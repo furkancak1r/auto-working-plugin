@@ -23,6 +23,9 @@ test("gui.cjs registers panel, menu item, slash command and footer slot", () => 
   assert.match(source, /name: 'autopanel'/)
   assert.match(source, /window\.bottom/)
   assert.match(source, /sendPrompt\('onay'\)/)
+  // First refresh runs before host mount; only stop polling after having
+  // been connected once (otherwise the panel sticks on "yükleniyor…").
+  assert.match(source, /wasConnected/)
 })
 
 test("gui setup is a no-op without ctx.add (host without GUI APIs)", () => {

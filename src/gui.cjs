@@ -163,8 +163,11 @@ function renderPanel(ctx, props) {
   stopBtn.onclick = () => void act(() => sendCommand('stop'));
   resumeBtn.onclick = () => void act(() => sendCommand('resume'));
 
+  let wasConnected = false;
   async function refresh() {
-    if (!root.isConnected) {
+    // First call happens before the host mounts the element.
+    if (root.isConnected) wasConnected = true;
+    else if (wasConnected) {
       clearInterval(timer);
       return;
     }
@@ -199,8 +202,10 @@ function renderFooter(ctx) {
   root.style.fontSize = '12px';
   root.style.opacity = '0.85';
   root.style.display = 'none';
+  let wasConnected = false;
   const load = async () => {
-    if (!root.isConnected) {
+    if (root.isConnected) wasConnected = true;
+    else if (wasConnected) {
       clearInterval(timer);
       return;
     }
