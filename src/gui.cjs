@@ -151,6 +151,9 @@ exports.default = {
             const value = pillGet ? pillGet() : cached;
             const s = value?.directory === input?.session?.directory ? value.snapshot : null;
             if (!s || s.status === 'idle') return undefined;
+            // Only the session that started the mission shows the pill;
+            // other sessions in the same project stay auto-free.
+            if (s.approvalSessionID && input?.session?.id !== s.approvalSessionID) return undefined;
             const sessionID = s.approvalSessionID ?? input.session.id;
             // Refresh immediately after an action so the pill reflects the
             // new state (running, or blocked again with its reason) instead

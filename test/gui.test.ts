@@ -25,6 +25,7 @@ test("gui is chat-first: composer pill + slash command, no side panel", () => {
   assert.match(source, /location: \{ directory \}/)
   // Blocked must read as "tıkandı" (with reason), never a vague "bekliyor".
   assert.match(source, /auto · tıkandı/)
+  assert.match(source, /input\?\.session\?\.id !== s\.approvalSessionID/)
   assert.match(source, /Tıkandı:/)
   assert.doesNotMatch(source, /auto · bekliyor/)
   // No side panel, menu launcher or bottom strip any more.

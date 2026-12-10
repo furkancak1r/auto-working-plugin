@@ -97,6 +97,9 @@ export default Plugin.define({
       }
       return {
         ...state,
+        // Closure value wins: it is set by every /auto command in this
+        // instance even when the persisted field predates that fix.
+        approvalSessionID: approvalSessionID ?? state.approvalSessionID,
         queueCandidateIDs: rankQueue(state).map((c) => c.id),
         latestMetrics: latest,
       }
