@@ -46,6 +46,10 @@ Config değişikliği canlı reload edilir; restart gerekmez (`/reload` zorla ye
   sohbette başlatılan mission diğer sohbetlerde görünmez. Aynı projedeki iki
   mission'ın turları çakışmayı önlemek için sıra ile koşar.
 - `/autopanel` komutu mission durumunu sohbete yazar (Desktop ve TUI).
+- **Çalışma şekli:** Planner ve worker, görevin ait olduğu sohbetin içinde
+  çalışır — her şeyi normal sohbette görür, araya girip yönlendirebilir veya
+  durdurabilirsin. Reviewer bağımsız kalması için ayrı child session'dadır;
+  sonucu sohbete yazılır.
 - **Desktop:** Yan panel yoktur; yönetim sohbettendir. Input alanının üstündeki
   ilerleme bildirimi (composer pill) durumu ve **Onayla / Reddet / Durdur /
   Devam et** aksiyonlarını gösterir; onay formu Desktop'ta render edilmese bile

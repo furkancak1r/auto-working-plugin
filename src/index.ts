@@ -495,10 +495,27 @@ export default Plugin.define({
       return null
     }
 
-    async function runChild(agent: string, title: string, promptText: string): Promise<string> {
-      const child = await ctx.session.create({ title: `auto: ${title}`, agent })
-      const childID = String((child as { id?: unknown }).id ?? "")
-      if (!childID) return ""
+    /**
+     * Run a model turn. Default: a throwaway child session. With
+     * `inPlace`, the turn runs in the approval session itself so the user
+     * sees the work live in normal chat and can steer/stop it there;
+     * only that turn's messages are read back.
+     */
+    async function runChild(
+      agent: string,
+      title: string,
+      promptText: string,
+      opts?: { inPlace?: boolean },
+    ): Promise<string> {
+      const inPlace = !!opts?.inPlace && !!approvalSessionID
+      let childID = ""
+      if (inPlace) {
+        childID = approvalSessionID as string
+      } else {
+        const child = await ctx.session.create({ title: `auto: ${title}`, agent })
+        childID = String((child as { id?: unknown }).id ?? "")
+        if (!childID) return ""
+      }
       currentChildID = childID
       childSessionIDs.add(childID)
       childOwner.set(childID, sessionID)
@@ -509,13 +526,15 @@ export default Plugin.define({
             attempt === 1
               ? promptText
               : `${promptText}\n\nPrevious attempt failed (${lastError ?? "empty response"}). Try again and complete the task.`
+          const baseline = inPlace ? (await sessionMessages(childID)).length : 0
           await ctx.session.prompt({ sessionID: childID as never, text: attemptPrompt })
           await ctx.session.wait({ sessionID: childID as never })
           await delay(300)
           const messages = await sessionMessages(childID)
-          const text = extractAssistantText(messages)
+          const sliced = inPlace ? messages.slice(baseline) : messages
+          const text = extractAssistantText(sliced)
           if (text) return text
-          const errObj = findChildError(messages)
+          const errObj = findChildError(sliced)
           lastError = errObj?.message ?? "empty response"
           if (stopRequested || attempt === maxChildAttempts) break
           let waitMs = retryDelayMs(attempt, errObj?.retryAfterMs)
@@ -531,10 +550,12 @@ export default Plugin.define({
         currentChildID = null
         childSessionIDs.delete(childID)
         childOwner.delete(childID)
-        try {
-          await ctx.session.remove({ sessionID: childID as never })
-        } catch {
-          // keep the transcript if removal is unavailable
+        if (!inPlace) {
+          try {
+            await ctx.session.remove({ sessionID: childID as never })
+          } catch {
+            // keep the transcript if removal is unavailable
+          }
         }
       }
     }
@@ -583,7 +604,7 @@ export default Plugin.define({
         "Existing candidates:",
         existing || "(none)",
         "",
-        "Explore the repository (read-only) and return ONLY a ```json array of 3-8 candidate objects. No other text.",
+        "Explore the repository (read-only) and return ONLY a ```json array of 3-8 candidate objects. No other text. Exploration only: do not edit any files.",
         'Each object: {"title": string, "domain": "speed"|"quality"|"organization"|"general", "approach": short stable summary of the technique, "impact": 1-5, "effort": 1-5, "risk": 1-5, "directiveIds": [], "metric": {"name": string, "direction": "lower"|"higher", "command": shell command whose stdout last number is the value, "before": null, "after": null} | null, "note": string}',
         "For speed candidates, prefer a metric command that prints a duration in seconds (lower is better), e.g. timing the test suite. Set metric to null only when the improvement is genuinely unmeasurable (e.g. folder organization). The metric command must be ONE simple invocation with no shell chaining or redirection (except a trailing 2>/dev/null), e.g. `grep -c 'pattern' file`, `wc -l file`, or `node scripts/bench.mjs`.",
       ].join("\n")
@@ -658,7 +679,7 @@ export default Plugin.define({
       if (state.verifyCommands.length === 0) state.verifyCommands = await detectVerify()
       let text: string
       try {
-        text = await runChild("auto-worker", "planning", plannerPrompt("initial"))
+        text = await runChild("auto-worker", "planning", plannerPrompt("initial"), { inPlace: true })
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
         state.lastError = message
@@ -681,7 +702,7 @@ export default Plugin.define({
     }
 
     async function scanPhase(): Promise<number> {
-      const text = await runChild("auto-worker", "rescan", plannerPrompt("rescan"))
+      const text = await runChild("auto-worker", "rescan", plannerPrompt("rescan"), { inPlace: true })
       state.lastPlannerOutput = text.slice(0, 2000)
       const added = adoptCandidates(parseCandidates(text))
       await measureBaselines(state.candidates.filter((c) => c.status === "queued"))
@@ -856,6 +877,7 @@ export default Plugin.define({
           ]
             .filter(Boolean)
             .join("\n"),
+          { inPlace: true },
         )
         void workerText
         skipWorkerOnce = false
@@ -893,6 +915,7 @@ export default Plugin.define({
         )
         const head = reviewText.slice(0, 400).toLowerCase()
         const reviewOk = head.includes("approve") && !head.includes("findings")
+        await notify(`Reviewer tur ${state.iteration}: ${reviewOk ? "APPROVE" : "FINDINGS"}`)
 
         const verdict = evaluateCandidate({ verifyOk, reviewOk, metric: candidate.metric })
         if (verdict.verdict === "pass") {
