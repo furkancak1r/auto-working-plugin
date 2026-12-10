@@ -216,8 +216,24 @@ export default Plugin.define({
                   { key: "note", type: "string", title: "Not (opsiyonel)", required: false },
                 ]
               : [{ key: "answer", type: "string", title: question, required: true }]
+          const baselineMessages = await sessionMessages(sessionID)
+          const baselineCount = baselineMessages.length
+          const baselineLastUser = extractTextByRole(baselineMessages, "user").trim()
           const form = await api.create({ sessionID, title: "auto-working", fields })
           pendingForm = { api, sessionID, formID: form.id }
+          await notify(
+            mode === "approval"
+              ? "Onay formu açıldı. Form görünmezse sohbete 'onay' yazman yeterli."
+              : "Soru soruldu. Form görünmezse cevabını sohbete yazabilirsin.",
+          )
+          const cancelPending = async () => {
+            pendingForm = null
+            try {
+              await api.cancel?.({ sessionID, formID: form.id, message: "sohbetten cevaplandı" })
+            } catch {
+              // already settled
+            }
+          }
           while (!stopRequested) {
             const detail = await api.get({ sessionID, formID: form.id })
             if (detail.state.status === "answered") {
@@ -230,6 +246,21 @@ export default Plugin.define({
             if (detail.state.status === "cancelled") {
               pendingForm = null
               return mode === "approval" ? "iptal" : null
+            }
+            // Dual channel: some clients (OpenCode Desktop) do not render
+            // plugin forms. Accept the answer from chat as well.
+            const messages = await sessionMessages(sessionID)
+            const chatText = extractTextByRole(messages, "user", baselineCount).trim()
+            if (chatText && chatText !== baselineLastUser) {
+              if (mode === "text") {
+                await cancelPending()
+                return chatText
+              }
+              const parsed = parseApprovalAnswer(chatText)
+              if (parsed) {
+                await cancelPending()
+                return parsed === "approve" ? "onay" : "iptal"
+              }
             }
             await delay(1500)
           }
