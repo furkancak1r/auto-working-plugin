@@ -66,6 +66,28 @@ test("evaluateCandidate: measurable regression reverts, unmeasurable passes on v
   assert.equal(failedVerify.verdict, "fix")
 })
 
+test("evaluateCandidate: present before but missing after is fix, wholly absent metric still passes", () => {
+  const missingAfterLower = evaluateCandidate({
+    verifyOk: true,
+    reviewOk: true,
+    metric: { name: "test_seconds", direction: "lower", before: 10, after: null, command: null },
+  })
+  assert.equal(missingAfterLower.verdict, "fix")
+  assert.match(missingAfterLower.reason, /after measurement missing/)
+  const missingAfterHigher = evaluateCandidate({
+    verifyOk: true,
+    reviewOk: true,
+    metric: { name: "throughput", direction: "higher", before: 10, after: null, command: null },
+  })
+  assert.equal(missingAfterHigher.verdict, "fix")
+  const whollyAbsent = evaluateCandidate({
+    verifyOk: true,
+    reviewOk: true,
+    metric: { name: "test_seconds", direction: "lower", before: null, after: null, command: null },
+  })
+  assert.equal(whollyAbsent.verdict, "pass")
+})
+
 function cand(over: Partial<Candidate>): Candidate {
   return {
     id: "c1",

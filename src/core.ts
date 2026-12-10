@@ -246,7 +246,11 @@ export type CandidateVerdict =
 
 /**
  * Decide a finished candidate. Measurable candidates must show a real
- * improvement; unmeasurable ones pass on verify + review alone.
+ * improvement; unmeasurable ones pass on verify + review alone. A declared
+ * metric whose measurement is incomplete — one side null, or both sides
+ * null despite a measurement command — is a failed measurement, not a
+ * pass. Only a wholly absent metric (null, or no command and no measured
+ * values) is unmeasurable.
  */
 export function evaluateCandidate(input: {
   verifyOk: boolean
@@ -256,6 +260,17 @@ export function evaluateCandidate(input: {
   if (!input.verifyOk) return { verdict: "fix", reason: "verification commands failed" }
   if (!input.reviewOk) return { verdict: "fix", reason: "reviewer reported findings" }
   const m = input.metric
+  if (
+    m &&
+    (m.before === null || m.after === null) &&
+    !(m.before === null && m.after === null && m.command === null)
+  ) {
+    if (m.before === null && m.after === null)
+      return { verdict: "fix", reason: `metric ${m.name} measurement missing (${m.before} -> ${m.after})` }
+    if (m.after === null)
+      return { verdict: "fix", reason: `metric ${m.name} after measurement missing (${m.before} -> null)` }
+    return { verdict: "fix", reason: `metric ${m.name} before measurement missing (null -> ${m.after})` }
+  }
   if (m && m.before !== null && m.after !== null) {
     if (m.direction === "lower" && m.after >= m.before)
       return { verdict: "revert", reason: `metric ${m.name} did not improve (${m.before} -> ${m.after})` }
