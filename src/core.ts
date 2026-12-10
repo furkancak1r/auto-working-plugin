@@ -205,7 +205,7 @@ export function scoreCandidate(candidate: Candidate, learning: LearningEntry[]):
 /** Rank queued candidates; called fresh every iteration (dynamic queue). */
 export function rankQueue(state: MissionState): Candidate[] {
   return state.candidates
-    .filter((c) => c.status === "queued")
+    .filter((c) => c.status === "queued" && !hasFailedSimilarApproach(c, state.learning))
     .map((c) => ({ c, score: scoreCandidate(c, state.learning) }))
     .sort((a, b) => b.score - a.score)
     .map((x) => x.c)
