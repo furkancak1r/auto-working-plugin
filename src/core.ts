@@ -46,14 +46,20 @@ export function validateMetricCommand(cmd: string | null | undefined): { ok: boo
   if (!cmd || !cmd.trim()) return { ok: false, reason: "empty command" }
   const c = cmd.trim()
   if (c.length > 200) return { ok: false, reason: "command too long" }
-  if (/[;&|><`$\n\r]/.test(c) || c.includes("$(")) {
+  // A trailing stderr redirect to /dev/null is harmless and common.
+  const noRedirect = c.replace(/\s*2>\/dev\/null\s*$/, "")
+  // Scan metacharacters outside single quotes (grep patterns are quoted
+  // literals); double quotes still reject on $, backtick or quote chars.
+  const unquoted = noRedirect.replace(/'[^']*'/g, "''")
+  if (/[;&|><`$"\n\r]/.test(unquoted) || unquoted.includes("$(")) {
     return { ok: false, reason: "shell chaining, redirection or substitution is not allowed" }
   }
-  if (METRIC_DENY.test(c)) return { ok: false, reason: "dangerous command rejected" }
-  const stripped = c.replace(/^(\/usr\/bin\/)?time\s+(-p\s+)?/, "")
+  if (METRIC_DENY.test(unquoted)) return { ok: false, reason: "dangerous command rejected" }
+  const stripped = noRedirect.replace(/^(\/usr\/bin\/)?time\s+(-p\s+)?/, "")
   const first = stripped.split(/\s+/)[0] ?? ""
   const allowed =
-    /^(npm|pnpm|yarn|bun|node|go|cargo|pytest|python3?|make)$/.test(first) || first.startsWith("./")
+    /^(npm|pnpm|yarn|bun|node|go|cargo|pytest|python3?|make|grep|wc)$/.test(first) ||
+    first.startsWith("./")
   if (!allowed) return { ok: false, reason: `runner not allowlisted: ${first || "(none)"}` }
   return { ok: true, reason: "" }
 }
