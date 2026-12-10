@@ -199,16 +199,33 @@ exports.default = {
                 { id: 'reject', label: 'Reddet', icon: 'circle-x', run: promptCmd('iptal') },
               );
             }
-            if (['planning', 'running', 'blocked', 'awaiting_approval'].includes(s.status)) {
-              rows.push({ id: 'stop', label: 'Durdur', icon: 'circle-x', run: commandCmd('stop') });
-            }
             if (['blocked', 'stopped', 'awaiting_directive'].includes(s.status)) {
               rows.push({ id: 'resume', label: 'Devam et', icon: 'circle-check', run: commandCmd('resume') });
             }
+            if (s.status !== 'stopped') {
+              rows.push({ id: 'stop', label: 'Durdur', icon: 'circle-x', run: commandCmd('stop') });
+            }
+            rows.push({
+              id: 'clear',
+              label: 'İptal et (temizle)',
+              icon: 'circle-x',
+              run: async () => {
+                try {
+                  await ctx.client.rpc(AUTOWORKING_RPC).clearSession({ sessionID });
+                } catch { /* best effort */ }
+                await pollPill();
+              },
+            });
+            const shortReason = (r) => {
+              if (!r) return '';
+              const first = String(r).split(/[;—]/)[0].trim();
+              return first.length > 38 ? `${first.slice(0, 37)}…` : first;
+            };
             const label =
               s.status === 'running' ? `auto · çalışıyor · tur ${s.iteration}`
               : s.status === 'awaiting_approval' ? 'auto · onay bekliyor'
-              : s.status === 'blocked' ? 'auto · tıkandı'
+              : s.status === 'blocked'
+                ? `auto · tıkandı${shortReason(s.blockedReason) ? `: ${shortReason(s.blockedReason)}` : ''}`
               : s.status === 'planning' ? 'auto · planlanıyor'
               : s.status === 'stopped' ? 'auto · durduruldu'
               : 'auto · yön bekleniyor';

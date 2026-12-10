@@ -29,6 +29,9 @@ alanına aynı mutlak yolu string olarak eklemek de çalışır (options'sız, v
 
 Config değişikliği canlı reload edilir; restart gerekmez (`/reload` zorla yeniler).
 
+npm paketi yayınlandıktan sonra aynı plugin tek satırla da kurulabilir:
+`"plugins": ["auto-working-plugin"]`
+
 ## Kullanım
 
 ```

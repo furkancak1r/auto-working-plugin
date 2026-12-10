@@ -2,3 +2,9 @@ node_modules/
 .auto-working/
 AUTO_MISSION.md
 AUTO_MISSION-*.md
+dist/*
+!dist/gui-experimental.cjs
+.DS_Store
+*.log
+coverage/
+.nyc_output/

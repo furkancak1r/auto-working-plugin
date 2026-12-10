@@ -1,7 +1,23 @@
 {
   "name": "auto-working-plugin",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "OpenCode V2 harness-level autonomous continuous-improvement plugin",
+  "license": "MIT",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "autonomous",
+    "agent",
+    "continuous-improvement"
+  ],
+  "homepage": "https://github.com/furkancak1r/auto-working-plugin#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/furkancak1r/auto-working-plugin.git"
+  },
+  "bugs": {
+    "url": "https://github.com/furkancak1r/auto-working-plugin/issues"
+  },
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
