@@ -923,6 +923,7 @@ export default Plugin.define({
 
       stopRequested = false
       state = createMission(text || "repoyu ölçülebilir şekilde sürekli iyileştir")
+      state.approvalSessionID = sessionID
       state.verifyCommands = []
       await persist()
       await notify("Mission planlanıyor; adaylar çıkarılınca onay isteyeceğim.")

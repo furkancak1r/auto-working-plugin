@@ -172,7 +172,10 @@ function renderPanel(ctx, props) {
       return;
     }
     try {
-      const result = await rpc().getSnapshot({});
+      // RPC is location-scoped: without an explicit directory the server
+      // answers for its default location (idle), not this session's project.
+      const directory = props?.session?.directory;
+      const result = await rpc().getSnapshot({}, directory ? { location: { directory } } : undefined);
       snapshot = JSON.parse(result.snapshotJson);
       showError(null);
       pre.textContent = formatSnapshot(snapshot);
@@ -210,7 +213,10 @@ function renderFooter(ctx) {
       return;
     }
     try {
-      const result = await ctx.client.rpc(AUTOWORKING_RPC).getSnapshot({});
+      const directory = ctx.sessions?.current?.()?.directory;
+      const result = await ctx.client
+        .rpc(AUTOWORKING_RPC)
+        .getSnapshot({}, directory ? { location: { directory } } : undefined);
       const s = JSON.parse(result.snapshotJson);
       if (s.status !== 'idle') {
         root.textContent = `auto: ${s.status} · tur ${s.iteration}`;

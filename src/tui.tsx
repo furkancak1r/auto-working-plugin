@@ -13,7 +13,12 @@ function useSnapshot(pollMs: number) {
   const [snap, setSnap] = createSignal<Snapshot | null>(null)
   const load = async () => {
     try {
-      const result = (await context.client.rpc(AutoWorking).getSnapshot({})) as { snapshotJson: string }
+      const directory = context.location?.directory
+      const result = (await context.client
+        .rpc(AutoWorking)
+        .getSnapshot({}, directory ? { location: { directory } } : undefined)) as {
+        snapshotJson: string
+      }
       setSnap(JSON.parse(result.snapshotJson) as Snapshot)
     } catch {
       // server unreachable or RPC not registered yet; next poll retries
