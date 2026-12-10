@@ -54,6 +54,7 @@ export interface Candidate {
   effort: number
   risk: number
   status: CandidateStatus
+  fixAttempts: number
   metric: CandidateMetric | null
   /** SHA the working tree was clean at when this candidate started. */
   startSHA: string | null
@@ -84,6 +85,12 @@ export interface MissionState {
   learning: LearningEntry[]
   blockedReason: string | null
   lastError: string | null
+  /** Session that receives approval questions and notifications. */
+  approvalSessionID: string | null
+  /** Pending approval form id, so a reload can cancel the stale form. */
+  pendingFormID: string | null
+  /** Set by plugin cleanup; a fresh timestamp means "reload, not restart". */
+  cleanShutdownAt: number | null
   verifyCommands: string[]
   startedAt: number
   updatedAt: number
@@ -108,6 +115,9 @@ export function emptyMission(now = Date.now()): MissionState {
     learning: [],
     blockedReason: null,
     lastError: null,
+    approvalSessionID: null,
+    pendingFormID: null,
+    cleanShutdownAt: null,
     verifyCommands: [],
     startedAt: now,
     updatedAt: now,
@@ -393,6 +403,7 @@ export function parseCandidates(text: string): Candidate[] {
       effort: clampScore(num(o.effort, 3)),
       risk: clampScore(num(o.risk, 3)),
       status: "queued",
+      fixAttempts: 0,
       metric: parseMetric(o.metric),
       startSHA: null,
       note: typeof o.note === "string" ? o.note : "",

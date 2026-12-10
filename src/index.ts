@@ -73,6 +73,8 @@ export default Plugin.define({
     const childSessionIDs = new Set<string>()
     let pendingForm: { api: FormApiLike; sessionID: string; formID: string } | null = null
     let recentErrors: string[] = []
+    let autoResume = false
+    let resumeFromVerifyCandidateID: string | null = null
     let emitChanged: (() => Promise<void>) | null = null
 
     function snapshot() {
@@ -133,7 +135,21 @@ export default Plugin.define({
         const candidate = loaded as MissionState
         if (typeof candidate.status === "string" && Array.isArray(candidate.directives)) {
           state = { ...emptyMission(candidate.startedAt ?? Date.now()), ...candidate }
-          if (["planning", "awaiting_approval", "running", "blocked"].includes(state.status)) {
+          approvalSessionID = state.approvalSessionID ?? null
+          const wasActive = ["planning", "awaiting_approval", "running"].includes(state.status)
+          const freshShutdown =
+            state.cleanShutdownAt !== null && Date.now() - state.cleanShutdownAt < 60_000
+          state.cleanShutdownAt = null
+          if (wasActive && freshShutdown) {
+            // Plugin reload (not a service restart): continue the loop. A
+            // running candidate resumes at verification, keeping the
+            // worker's already-applied changes in the tree.
+            autoResume = true
+            if (state.status === "running") {
+              const current = state.candidates.find((c) => c.status === "running")
+              if (current) resumeFromVerifyCandidateID = current.id
+            }
+          } else if (wasActive || state.status === "blocked") {
             state.status = "blocked"
             state.blockedReason = "Servis yeniden başladı; devam için /auto resume çalıştır."
           }
@@ -222,13 +238,15 @@ export default Plugin.define({
           const baselineLastUser = extractTextByRole(baselineMessages, "user").trim()
           const form = await api.create({ sessionID, title: "auto-working", fields })
           pendingForm = { api, sessionID, formID: form.id }
+          state.pendingFormID = form.id
+          await persist()
           await notify(
             mode === "approval"
               ? "Onay formu açıldı. Form görünmezse sohbete 'onay' yazman yeterli."
               : "Soru soruldu. Form görünmezse cevabını sohbete yazabilirsin.",
           )
           const cancelPending = async () => {
-            pendingForm = null
+            pendingForm = null; state.pendingFormID = null
             try {
               await api.cancel?.({ sessionID, formID: form.id, message: "sohbetten cevaplandı" })
             } catch {
@@ -238,14 +256,14 @@ export default Plugin.define({
           while (!stopRequested) {
             const detail = await api.get({ sessionID, formID: form.id })
             if (detail.state.status === "answered") {
-              pendingForm = null
+              pendingForm = null; state.pendingFormID = null
               const answer = detail.state.answer ?? {}
               if (mode === "approval") return answer.approve === true ? "onay" : "iptal"
               const value = answer.answer
               return typeof value === "string" && value.trim() ? value.trim() : "devam"
             }
             if (detail.state.status === "cancelled") {
-              pendingForm = null
+              pendingForm = null; state.pendingFormID = null
               return mode === "approval" ? "iptal" : null
             }
             // Dual channel: some clients (OpenCode Desktop) do not render
@@ -265,7 +283,7 @@ export default Plugin.define({
             }
             await delay(1500)
           }
-          pendingForm = null
+          pendingForm = null; state.pendingFormID = null
           return null
         } catch {
           // fall through to the polling path
@@ -489,7 +507,7 @@ export default Plugin.define({
     async function runOneIteration(): Promise<boolean> {
       refreshDirectiveProgress(state)
       let ranked = rankQueue(state)
-      if (ranked.length === 0) {
+      if (ranked.length === 0 && !resumeFromVerifyCandidateID) {
         const added = await scanPhase()
         ranked = rankQueue(state)
         if (ranked.length === 0) {
@@ -525,10 +543,15 @@ export default Plugin.define({
         }
       }
 
-      const candidate = ranked[0]
+      const resumedCandidate = resumeFromVerifyCandidateID
+        ? state.candidates.find((c) => c.id === resumeFromVerifyCandidateID && c.status === "running")
+        : undefined
+      const candidate = resumedCandidate ?? ranked[0]
+      let skipWorkerOnce = !!resumedCandidate
+      if (resumedCandidate) resumeFromVerifyCandidateID = null
       await ensureMissionIgnored()
       const inRepo = await isGitRepo(directory)
-      if (inRepo) {
+      if (inRepo && !resumedCandidate) {
         const tree = await workingTreeStatus(directory)
         if (treeDirtyIgnoringMissionFiles(tree)) {
           state.status = "blocked"
@@ -542,25 +565,30 @@ export default Plugin.define({
         candidate.startSHA = await headSHA(directory)
       }
 
-      candidate.status = "running"
-      state.currentCandidateID = candidate.id
-      state.iteration += 1
+      if (!resumedCandidate) {
+        candidate.status = "running"
+        candidate.fixAttempts = 0
+        state.currentCandidateID = candidate.id
+        state.iteration += 1
+        recentErrors = []
+      }
       state.blockedReason = null
-      recentErrors = []
 
       let metricBefore: number | null = candidate.metric?.before ?? null
-      if (candidate.metric?.command) {
+      if (!resumedCandidate && candidate.metric?.command) {
         const measured = await measure(candidate.metric.command)
         if (measured !== null) metricBefore = measured
       }
       await persist()
-      await notify(`Tur ${state.iteration}: "${candidate.title}" başladı.`)
+      if (!resumedCandidate) await notify(`Tur ${state.iteration}: "${candidate.title}" başladı.`)
 
-      let fixAttempts = 0
+      let fixAttempts = candidate.fixAttempts ?? 0
       let fixContext = ""
       for (;;) {
         if (stopRequested) return false
-        const workerText = await runChild(
+        const workerText = skipWorkerOnce
+          ? ""
+          : await runChild(
           "auto-worker",
           candidate.title,
           [
@@ -584,6 +612,7 @@ export default Plugin.define({
             .join("\n"),
         )
         void workerText
+        skipWorkerOnce = false
 
         const verifyLines: string[] = []
         let verifyOk = true
@@ -645,6 +674,7 @@ export default Plugin.define({
           return true
         }
         fixAttempts += 1
+        candidate.fixAttempts = fixAttempts
         fixContext = [
           `Problem: ${verdict.reason}`,
           verifyOk ? "" : `Verification failures:\n${verifySummary.slice(0, 4000)}`,
@@ -726,6 +756,7 @@ export default Plugin.define({
 
     async function handleCommand(sessionID: string, rawText: string): Promise<void> {
       approvalSessionID = sessionID
+      state.approvalSessionID = sessionID
       const text = (rawText ?? "").trim()
       const lower = text.toLowerCase()
       const sub = (word: string) => lower === word || lower.startsWith(`${word} `) || lower.startsWith(`${word}\n`)
@@ -751,7 +782,7 @@ export default Plugin.define({
           } catch {
             // form may already be settled
           }
-          pendingForm = null
+          pendingForm = null; state.pendingFormID = null
         }
         await persist()
         await notify("Durduruldu. /auto resume ile kaldığı yerden devam edebilirsin.")
@@ -812,6 +843,20 @@ export default Plugin.define({
 
     await load()
     await persist()
+    if (state.pendingFormID && approvalSessionID) {
+      const staleFormID = state.pendingFormID
+      state.pendingFormID = null
+      try {
+        await formApi()?.cancel?.({
+          sessionID: approvalSessionID,
+          formID: staleFormID,
+          message: "plugin yeniden yüklendi",
+        })
+      } catch {
+        // already settled
+      }
+      await persist()
+    }
 
     await ctx.agent.transform((editor) => {
       editor.update("auto-worker", (agent) => {
@@ -883,10 +928,25 @@ export default Plugin.define({
       await registration.events.emit("changed", {})
     }
 
-    return () => {
+    if (autoResume) {
+      launchLoop()
+      await notify("Plugin yeniden yüklendi; mission kaldığı yerden sürdürülüyor.")
+    }
+
+    return async () => {
       stopRequested = true
+      state.cleanShutdownAt = Date.now()
+      try {
+        await ctx.storage.set(storageKey, state as never)
+      } catch {
+        // a hard kill simply loses the marker and falls back to resume-ask
+      }
       if (currentChildID) {
-        void ctx.session.interrupt({ sessionID: currentChildID as never, resume: false }).catch(() => {})
+        try {
+          await ctx.session.interrupt({ sessionID: currentChildID as never, resume: false })
+        } catch {
+          // child may already be idle
+        }
       }
     }
   },

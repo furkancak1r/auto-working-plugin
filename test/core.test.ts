@@ -70,6 +70,7 @@ function cand(over: Partial<Candidate>): Candidate {
     effort: 2,
     risk: 2,
     status: "queued",
+    fixAttempts: 0,
     metric: null,
     startSHA: null,
     note: "",
