@@ -145,6 +145,10 @@ export default Plugin.define({
             // running candidate resumes at verification, keeping the
             // worker's already-applied changes in the tree.
             autoResume = true
+            if (state.status === "awaiting_approval" && state.candidates.length === 0) {
+              // Empty plan from a failed planner must be replanned, not re-asked.
+              state.status = "planning"
+            }
             if (state.status === "running") {
               const current = state.candidates.find((c) => c.status === "running")
               if (current) resumeFromVerifyCandidateID = current.id
@@ -312,6 +316,21 @@ export default Plugin.define({
       return null
     }
 
+    /** Surface a child turn's provider/tool error instead of an empty reply. */
+    function findChildError(messages: unknown[]): string | null {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const m = messages[i] as Record<string, unknown> | null
+        if (!m || typeof m !== "object") continue
+        const failed = m.finish === "error" || m.outcome === "failed"
+        const err = m.error as { type?: unknown; message?: unknown } | undefined
+        if (failed && err && typeof err.message === "string" && err.message) {
+          const type = typeof err.type === "string" ? `${err.type}: ` : ""
+          return `${type}${err.message}`
+        }
+      }
+      return null
+    }
+
     async function runChild(agent: string, title: string, promptText: string): Promise<string> {
       const child = await ctx.session.create({ title: `auto: ${title}`, agent })
       const childID = String((child as { id?: unknown }).id ?? "")
@@ -322,7 +341,10 @@ export default Plugin.define({
         await ctx.session.prompt({ sessionID: childID as never, text: promptText })
         await ctx.session.wait({ sessionID: childID as never })
         await delay(300)
-        let text = extractAssistantText(await sessionMessages(childID))
+        let messages = await sessionMessages(childID)
+        let text = extractAssistantText(messages)
+        let childError = findChildError(messages)
+        if (childError && !text) throw new Error(childError)
         if (!text && !stopRequested) {
           await ctx.session.prompt({
             sessionID: childID as never,
@@ -330,7 +352,10 @@ export default Plugin.define({
           })
           await ctx.session.wait({ sessionID: childID as never })
           await delay(300)
-          text = extractAssistantText(await sessionMessages(childID))
+          messages = await sessionMessages(childID)
+          text = extractAssistantText(messages)
+          childError = findChildError(messages)
+          if (childError && !text) throw new Error(childError)
         }
         return text
       } finally {
@@ -429,19 +454,60 @@ export default Plugin.define({
       }
     }
 
+    async function askRetryOrStop(reason: string): Promise<void> {
+      state.status = "blocked"
+      state.blockedReason = reason
+      await persist()
+      const answer = await askHuman(
+        `auto-working: ${reason}\nYeniden denemek için 'tekrar' yaz, yeni yön için onu yaz, beklemeye almak için 'iptal' yaz.`,
+        "text",
+      )
+      if (!answer || parseApprovalAnswer(answer) === "reject") {
+        state.status = "awaiting_directive"
+        state.blockedReason = null
+        await persist()
+        return
+      }
+      if (!/tekrar|retry|yeniden/i.test(answer)) {
+        for (const d of parseDirectives(answer)) {
+          if (!state.directives.some((x) => x.text === d.text)) state.directives.push(d)
+        }
+      }
+      state.status = "planning"
+      state.blockedReason = null
+      await persist()
+    }
+
     async function planningPhase(): Promise<void> {
       await ensureMissionIgnored()
       if (state.verifyCommands.length === 0) state.verifyCommands = await detectVerify()
-      const text = await runChild("auto-worker", "planning", plannerPrompt("initial"))
+      let text: string
+      try {
+        text = await runChild("auto-worker", "planning", plannerPrompt("initial"))
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        state.lastError = message
+        state.lastPlannerOutput = null
+        await persist()
+        await notify(`Planner çalışamadı: ${message}`)
+        await askRetryOrStop(`Planner çalışamadı: ${message}`)
+        return
+      }
+      state.lastPlannerOutput = text.slice(0, 2000)
       const added = adoptCandidates(parseCandidates(text))
+      if (added === 0) {
+        await askRetryOrStop("Planner aday üretemedi (model çıktısı ayrıştırılamadı).")
+        return
+      }
       await measureBaselines(state.candidates.filter((c) => c.status === "queued"))
       state.status = "awaiting_approval"
-      state.blockedReason = added === 0 ? "Planner aday üretemedi." : null
+      state.blockedReason = null
       await persist()
     }
 
     async function scanPhase(): Promise<number> {
       const text = await runChild("auto-worker", "rescan", plannerPrompt("rescan"))
+      state.lastPlannerOutput = text.slice(0, 2000)
       const added = adoptCandidates(parseCandidates(text))
       await measureBaselines(state.candidates.filter((c) => c.status === "queued"))
       await persist()
@@ -733,6 +799,7 @@ export default Plugin.define({
             state.status = "blocked"
             state.blockedReason = `Beklenmedik hata: ${state.lastError}`
             await persist().catch(() => {})
+            await notify(`Mission beklenmedik hatayla durdu: ${state.lastError}. /auto resume ile devam edebilirsin.`).catch(() => {})
           }
         })
         .finally(() => {

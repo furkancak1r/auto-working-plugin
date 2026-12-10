@@ -91,6 +91,8 @@ export interface MissionState {
   pendingFormID: string | null
   /** Set by plugin cleanup; a fresh timestamp means "reload, not restart". */
   cleanShutdownAt: number | null
+  /** Last planner raw output (truncated), kept for diagnosis. */
+  lastPlannerOutput: string | null
   verifyCommands: string[]
   startedAt: number
   updatedAt: number
@@ -118,6 +120,7 @@ export function emptyMission(now = Date.now()): MissionState {
     approvalSessionID: null,
     pendingFormID: null,
     cleanShutdownAt: null,
+    lastPlannerOutput: null,
     verifyCommands: [],
     startedAt: now,
     updatedAt: now,
@@ -358,9 +361,18 @@ export function detectVerifyCommands(input: VerifyDetectionInput): string[] {
     const spans = input.agentsMdText.match(/`([^`]+)`/g) ?? []
     for (const raw of spans) {
       const cmd = raw.slice(1, -1).trim()
-      if (/\b(test|lint|check|typecheck|build)\b/.test(cmd) && cmd.length <= 120) fromAgents.push(cmd)
+      // Only plausible runner invocations count. Docs often mention test
+      // file globs (test/browser-*.mjs) in backticks; those are not commands.
+      const startsWithRunner = /^(npm|pnpm|yarn|bun|make|go|cargo|pytest|python3?|node)\b/.test(cmd)
+      if (
+        startsWithRunner &&
+        !cmd.includes("*") &&
+        /\b(test|lint|check|typecheck|build)\b/.test(cmd) &&
+        cmd.length <= 120
+      ) {
+        fromAgents.push(cmd)
+      }
     }
-    if (fromAgents.length > 0) return [...new Set(fromAgents)].slice(0, 4)
   }
 
   const out: string[] = []
@@ -384,7 +396,11 @@ export function detectVerifyCommands(input: VerifyDetectionInput): string[] {
   if (files.has("pyproject.toml") || files.has("pytest.ini") || files.has("setup.cfg")) out.push("pytest")
   if (files.has("Makefile") && out.length === 0) out.push("make test")
 
-  return [...new Set(out)].slice(0, 4)
+  // Deterministic package test script first, then AGENTS.md commands,
+  // then the remaining detected commands.
+  const pkgTest = out.find((c) => /(^|\s)test($|\s)/.test(c) && !c.includes("lint"))
+  const merged = [...(pkgTest ? [pkgTest] : []), ...fromAgents, ...out]
+  return [...new Set(merged)].slice(0, 4)
 }
 
 /** Extract candidate objects a planner/worker model returned as JSON. */
@@ -475,14 +491,18 @@ export function extractTextByRole(messages: unknown[], role: string, fromIndex =
     if (info && typeof info.role === "string") return info.role
     return ""
   }
+  let sawRole = false
   for (let i = messages.length - 1; i >= Math.max(0, fromIndex); i -= 1) {
     if (roleOf(messages[i]) !== role) continue
+    sawRole = true
     const out: string[] = []
     collect(messages[i], out)
     const joined = out.join("\n").trim()
     if (joined) return joined
   }
-  if (role !== "assistant") return ""
+  // An assistant turn that exists but produced no text (e.g. provider
+  // error) must not fall back to echoing the user's prompt.
+  if (sawRole || role !== "assistant") return ""
   const out: string[] = []
   collect(messages.slice(Math.max(0, fromIndex)), out)
   return out.join("\n").trim()

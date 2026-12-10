@@ -147,6 +147,14 @@ test("verify commands precedence: options > AGENTS.md > auto-detect", () => {
     }),
     ["pnpm test", "pnpm build"],
   )
+  // AGENTS.md glob mentions are not commands; the package test script wins first place.
+  const globbed = detectVerifyCommands({
+    agentsMdText: "run `test/browser-*.mjs` and `npm run build:locales`",
+    packageScripts: { test: "node --test" },
+    presentFiles: ["package.json"],
+  })
+  assert.equal(globbed[0], "npm test")
+  assert.ok(!globbed.some((c) => c.includes("*")))
 })
 
 test("isStuck detects three identical consecutive errors", () => {
@@ -178,6 +186,12 @@ test("user text extraction and approval parsing (polling fallback)", () => {
   ]
   assert.equal(extractTextByRole(real, "user"), "onay")
   assert.equal(extractAssistantText(real), "tamam")
+  // Assistant turn exists but is empty (provider error): never echo the user prompt.
+  const failed = [
+    { type: "user", payload: { text: "```json [] ```" } },
+    { type: "assistant", content: [], finish: "error" },
+  ]
+  assert.equal(extractAssistantText(failed), "")
   assert.equal(parseApprovalAnswer("onay"), "approve")
   assert.equal(parseApprovalAnswer("iptal et"), "reject")
   assert.equal(parseApprovalAnswer("biraz daha düşün"), null)
