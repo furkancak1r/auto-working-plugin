@@ -8,6 +8,7 @@ Checkpoint notları:
 - TUI panel: tip kontrolü + RPC canlı doğrulandı; slot render'ı bu ortamda görsel olarak doğrulanamadı.
 - Desktop GUI part'ı eklendi (`src/gui.cjs`): yan panel sekmesi, `session.panel` menü girişi, `/autopanel` komutu, alt durum şeridi, Onayla/Reddet/Durdur/Devam et butonları (sohbet `onay` kanalıyla aynı yolu kullanır). Servis plugin listesinde `gui: true` görüldü.
 - Reload-resume: plugin reload'unda temiz kapanış işaretiyle loop otomatik sürer; çalışan aday worker turunu atlayıp verify'den devam eder. Sert restartta eski davranış (blocked + `/auto resume`) korunur.
+- v0.2.0: per-session mission binding, child retry (9 deneme), commitAll mission-file exclude, form settle, bildirim dedupe + push bildirimi, trend kartı, CI + release.
 
 ## Amaç
 
