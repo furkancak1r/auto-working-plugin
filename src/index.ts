@@ -15,6 +15,8 @@ import {
   parseDirectives,
   rankQueue,
   recordMetric,
+  retryDelayMs,
+  DEFAULT_CHILD_ATTEMPTS,
   refreshDirectiveProgress,
   type Candidate,
   type MissionState,
@@ -52,7 +54,11 @@ export default Plugin.define({
   id: "auto-working",
   async setup(ctx) {
     const directory = String(ctx.location.directory)
-    const options = (ctx.options ?? {}) as { verifyCommands?: unknown; maxFixAttempts?: unknown }
+    const options = (ctx.options ?? {}) as {
+      verifyCommands?: unknown
+      maxFixAttempts?: unknown
+      maxChildAttempts?: unknown
+    }
     const optionVerify = Array.isArray(options.verifyCommands)
       ? options.verifyCommands.filter((x): x is string => typeof x === "string" && x.length > 0)
       : null
@@ -60,6 +66,10 @@ export default Plugin.define({
       typeof options.maxFixAttempts === "number" && options.maxFixAttempts >= 1
         ? Math.floor(options.maxFixAttempts)
         : 3
+    const maxChildAttempts =
+      typeof options.maxChildAttempts === "number" && options.maxChildAttempts >= 1
+        ? Math.floor(options.maxChildAttempts)
+        : DEFAULT_CHILD_ATTEMPTS
 
     const storageKey = `mission:${directory}`
     const backupDir = join(directory, ".auto-working")
@@ -317,15 +327,22 @@ export default Plugin.define({
     }
 
     /** Surface a child turn's provider/tool error instead of an empty reply. */
-    function findChildError(messages: unknown[]): string | null {
+    function findChildError(
+      messages: unknown[],
+    ): { message: string; retryAfterMs: number | null } | null {
       for (let i = messages.length - 1; i >= 0; i -= 1) {
         const m = messages[i] as Record<string, unknown> | null
         if (!m || typeof m !== "object") continue
         const failed = m.finish === "error" || m.outcome === "failed"
-        const err = m.error as { type?: unknown; message?: unknown } | undefined
+        const err = m.error as
+          | { type?: unknown; message?: unknown; retryAfterMs?: unknown }
+          | undefined
         if (failed && err && typeof err.message === "string" && err.message) {
           const type = typeof err.type === "string" ? `${err.type}: ` : ""
-          return `${type}${err.message}`
+          return {
+            message: `${type}${err.message}`,
+            retryAfterMs: typeof err.retryAfterMs === "number" ? err.retryAfterMs : null,
+          }
         }
       }
       return null
@@ -338,26 +355,30 @@ export default Plugin.define({
       currentChildID = childID
       childSessionIDs.add(childID)
       try {
-        await ctx.session.prompt({ sessionID: childID as never, text: promptText })
-        await ctx.session.wait({ sessionID: childID as never })
-        await delay(300)
-        let messages = await sessionMessages(childID)
-        let text = extractAssistantText(messages)
-        let childError = findChildError(messages)
-        if (childError && !text) throw new Error(childError)
-        if (!text && !stopRequested) {
-          await ctx.session.prompt({
-            sessionID: childID as never,
-            text: "Finish now and reply with only your short result summary.",
-          })
+        let lastError: string | null = null
+        for (let attempt = 1; attempt <= maxChildAttempts; attempt += 1) {
+          const attemptPrompt =
+            attempt === 1
+              ? promptText
+              : `${promptText}\n\nPrevious attempt failed (${lastError ?? "empty response"}). Try again and complete the task.`
+          await ctx.session.prompt({ sessionID: childID as never, text: attemptPrompt })
           await ctx.session.wait({ sessionID: childID as never })
           await delay(300)
-          messages = await sessionMessages(childID)
-          text = extractAssistantText(messages)
-          childError = findChildError(messages)
-          if (childError && !text) throw new Error(childError)
+          const messages = await sessionMessages(childID)
+          const text = extractAssistantText(messages)
+          if (text) return text
+          const errObj = findChildError(messages)
+          lastError = errObj?.message ?? "empty response"
+          if (stopRequested || attempt === maxChildAttempts) break
+          let waitMs = retryDelayMs(attempt, errObj?.retryAfterMs)
+          while (waitMs > 0 && !stopRequested) {
+            const chunk = Math.min(500, waitMs)
+            await delay(chunk)
+            waitMs -= chunk
+          }
+          if (stopRequested) break
         }
-        return text
+        throw new Error(lastError ?? "child session failed")
       } finally {
         currentChildID = null
         childSessionIDs.delete(childID)

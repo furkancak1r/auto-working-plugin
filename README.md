@@ -16,7 +16,8 @@ milestone raporları çıkarır, başarısız yaklaşımları öğrenir, kullan�
       "package": "/Users/furkancakir/Desktop/FurkanPRS/Kodlar/Projeler/test/auto-working-plugin",
       "options": {
         "verifyCommands": null,
-        "maxFixAttempts": 3
+        "maxFixAttempts": 3,
+        "maxChildAttempts": 9
       }
     }
   ]

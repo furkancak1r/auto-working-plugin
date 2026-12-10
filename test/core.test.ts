@@ -16,6 +16,8 @@ import {
   extractAssistantText,
   extractTextByRole,
   parseApprovalAnswer,
+  retryDelayMs,
+  DEFAULT_CHILD_ATTEMPTS,
   type MissionState,
 } from "../src/core.ts"
 
@@ -155,6 +157,16 @@ test("verify commands precedence: options > AGENTS.md > auto-detect", () => {
   })
   assert.equal(globbed[0], "npm test")
   assert.ok(!globbed.some((c) => c.includes("*")))
+})
+
+test("retryDelayMs backs off exponentially and respects retry-after (capped)", () => {
+  assert.equal(DEFAULT_CHILD_ATTEMPTS, 9)
+  assert.equal(retryDelayMs(1), 2000)
+  assert.equal(retryDelayMs(2), 4000)
+  assert.equal(retryDelayMs(3), 8000)
+  assert.equal(retryDelayMs(1, 500), 2000)
+  assert.equal(retryDelayMs(1, 53_694_000), 30_000)
+  assert.equal(retryDelayMs(10), 60_000)
 })
 
 test("isStuck detects three identical consecutive errors", () => {

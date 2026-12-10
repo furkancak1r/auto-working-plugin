@@ -283,6 +283,20 @@ export function evaluateCandidate(input: {
   return { verdict: "pass", reason: "verification, review and (if measurable) metric all pass" }
 }
 
+/** Default total attempts for a child session (mirrors core provider retries). */
+export const DEFAULT_CHILD_ATTEMPTS = 9
+
+/**
+ * Backoff between child attempts: exponential from 2s capped at 60s, but at
+ * least a provider-supplied retry-after (capped at 30s so a multi-hour quota
+ * window still surfaces as blocked instead of hanging the mission).
+ */
+export function retryDelayMs(attempt: number, retryAfterMs?: number | null): number {
+  const exp = Math.min(2000 * 2 ** Math.max(0, attempt - 1), 60_000)
+  const ra = retryAfterMs && retryAfterMs > 0 ? Math.min(retryAfterMs, 30_000) : 0
+  return Math.max(exp, ra)
+}
+
 /** Same-error loop guard: identical normalized errors back to back. */
 export function isStuck(errors: string[]): boolean {
   if (errors.length < 3) return false
