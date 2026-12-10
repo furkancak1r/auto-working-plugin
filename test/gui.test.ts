@@ -4,7 +4,7 @@ import { createRequire } from "node:module"
 import { readFileSync } from "node:fs"
 
 const requireCjs = createRequire(import.meta.url)
-const gui = requireCjs("../src/gui.cjs") as {
+const gui = requireCjs("../dist/gui-experimental.cjs") as {
   default: { setup: (ctx: unknown) => void; main: (ctx: unknown) => void }
   AUTOWORKING_RPC: { id: string; methods: Record<string, unknown> }
 }
@@ -17,7 +17,7 @@ test("gui.cjs loads in plain Node and exports setup/main + RPC contract", () => 
 })
 
 test("gui is chat-first: composer pill + slash command, no side panel", () => {
-  const source = readFileSync(new URL("../src/gui.cjs", import.meta.url), "utf8")
+  const source = readFileSync(new URL("../dist/gui-experimental.cjs", import.meta.url), "utf8")
   assert.match(source, /ComposerPill/)
   assert.match(source, /name: 'autopanel'/)
   assert.match(source, /promptCmd\('onay'\)/)

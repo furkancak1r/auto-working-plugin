@@ -10,6 +10,7 @@ import {
   extractTextByRole,
   isStuck,
   latestMetric,
+  notifyDedupeKey,
   parseApprovalAnswer,
   parseCandidates,
   parseDirectives,
@@ -47,6 +48,11 @@ interface FormApiLike {
     state: { status: string; answer?: Record<string, unknown>; message?: string }
   }>
   cancel?: (input: { sessionID: string; formID: string; message?: string }) => Promise<void>
+  reply?: (input: {
+    sessionID: string
+    formID: string
+    answer: Record<string, unknown>
+  }) => Promise<void>
   list?: (input: { sessionID: string }) => Promise<Array<{ id: string }>>
 }
 
@@ -287,10 +293,39 @@ export default Plugin.define({
 
     async function notify(text: string): Promise<void> {
       if (!approvalSessionID) return
+      // Reload can briefly run two instances; suppress identical repeats
+      // within 30s using shared storage as the dedupe ledger.
+      const dedupeKey = `notify:${notifyDedupeKey(approvalSessionID, text)}`
+      try {
+        const prev = await ctx.storage.get(dedupeKey)
+        const now = Date.now()
+        if (typeof prev === "number" && now - prev < 30_000) return
+        await ctx.storage.set(dedupeKey, now as never)
+      } catch {
+        // storage unavailable: notify anyway
+      }
       try {
         await ctx.session.synthetic({ sessionID: approvalSessionID as never, text: `[auto-working] ${text}` })
       } catch {
         // session may be gone; panel still shows the state
+      }
+    }
+
+    /** Phone push for moments that need a human (approval / blocked). */
+    async function pushNotify(body: string): Promise<void> {
+      const sid = approvalSessionID ?? state.approvalSessionID
+      if (!sid) return
+      try {
+        const push = (
+          ctx as unknown as {
+            experimental?: {
+              push?: { send?: (input: Record<string, unknown>) => Promise<void> }
+            }
+          }
+        ).experimental?.push
+        await push?.send?.({ id: `auto-working-${sid}`, sessionID: sid, body, attention: true })
+      } catch {
+        // no phone registered / push unavailable: chat card still shows it
       }
     }
 
@@ -326,6 +361,9 @@ export default Plugin.define({
     async function askHuman(question: string, mode: "approval" | "text"): Promise<string | null> {
       if (!approvalSessionID) return null
       const sessionID = approvalSessionID
+      await pushNotify(
+        mode === "approval" ? "auto-working plan onayı bekliyor" : "auto-working bir soru sordu",
+      )
 
       const api = formApi()
       if (api) {
@@ -349,12 +387,18 @@ export default Plugin.define({
               ? "Onay formu açıldı. Form görünmezse sohbete 'onay' yazman yeterli."
               : "Soru soruldu. Form görünmezse cevabını sohbete yazabilirsin.",
           )
-          const cancelPending = async () => {
+          // Settle via reply first (cancel alone left orphan pending forms
+          // on some hosts); fall back to cancel.
+          const settlePending = async (answer: Record<string, unknown>) => {
             pendingForm = null; state.pendingFormID = null
             try {
-              await api.cancel?.({ sessionID, formID: form.id, message: "sohbetten cevaplandı" })
+              await api.reply?.({ sessionID, formID: form.id, answer })
             } catch {
-              // already settled
+              try {
+                await api.cancel?.({ sessionID, formID: form.id, message: "sohbetten cevaplandı" })
+              } catch {
+                // already settled
+              }
             }
           }
           while (!stopRequested) {
@@ -376,12 +420,12 @@ export default Plugin.define({
             const chatText = extractTextByRole(messages, "user", baselineCount).trim()
             if (chatText && chatText !== baselineLastUser) {
               if (mode === "text") {
-                await cancelPending()
+                await settlePending({ answer: chatText })
                 return chatText
               }
               const parsed = parseApprovalAnswer(chatText)
               if (parsed) {
-                await cancelPending()
+                await settlePending({ approve: parsed === "approve" })
                 return parsed === "approve" ? "onay" : "iptal"
               }
             }
@@ -959,17 +1003,26 @@ export default Plugin.define({
             // child may already be idle
           }
         }
-        if (pendingForm?.api.cancel) {
+        if (pendingForm) {
+          const pf = pendingForm
+          pendingForm = null; state.pendingFormID = null
           try {
-            await pendingForm.api.cancel({
-              sessionID: pendingForm.sessionID,
-              formID: pendingForm.formID,
-              message: "auto-working durduruldu",
+            await pf.api.reply?.({
+              sessionID: pf.sessionID,
+              formID: pf.formID,
+              answer: { approve: false },
             })
           } catch {
-            // form may already be settled
+            try {
+              await pf.api.cancel?.({
+                sessionID: pf.sessionID,
+                formID: pf.formID,
+                message: "auto-working durduruldu",
+              })
+            } catch {
+              // form may already be settled
+            }
           }
-          pendingForm = null; state.pendingFormID = null
         }
         await persist()
         await notify("Durduruldu. /auto resume ile kaldığı yerden devam edebilirsin.")

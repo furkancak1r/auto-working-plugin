@@ -123,7 +123,14 @@ export function renderStatusCard(state: MissionState): string {
   lines.push(`Kuyruk: ${queued} aday${last ? ` · Son: ${last.title} (${last.status})` : ""}`)
   const metricNames = [...new Set(state.metrics.map((m) => m.name))]
   if (metricNames.length > 0) {
-    lines.push(`Ölçüm: ${metricNames.map((n) => `${n}=${latestMetric(state, n)}`).join(" · ")}`)
+    lines.push(
+      `Ölçüm: ${metricNames
+        .map((n) => {
+          const series = state.metrics.filter((m) => m.name === n).slice(-4).map((m) => m.value)
+          return `${n}: ${series.join(" → ")}`
+        })
+        .join(" · ")}`,
+    )
   }
   if (state.status === "awaiting_approval") {
     lines.push(`Onay bekleniyor: sohbete 'onay' yaz veya paneldeki Onayla'yı kullan.`)
@@ -318,6 +325,17 @@ export function evaluateCandidate(input: {
       return { verdict: "revert", reason: `metric ${m.name} did not improve (${m.before} -> ${m.after})` }
   }
   return { verdict: "pass", reason: "verification, review and (if measurable) metric all pass" }
+}
+
+/** Stable dedupe key for identical notifications (reload duplicates). */
+export function notifyDedupeKey(sessionID: string, text: string): string {
+  let hash = 0x811c9dc5
+  const input = `${sessionID}:${text}`
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash.toString(16).padStart(8, "0")
 }
 
 /** Default total attempts for a child session (mirrors core provider retries). */

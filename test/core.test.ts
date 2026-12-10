@@ -15,6 +15,7 @@ import {
   type LearningEntry,
   extractAssistantText,
   extractTextByRole,
+  notifyDedupeKey,
   parseApprovalAnswer,
   renderStatusCard,
   retryDelayMs,
@@ -175,7 +176,7 @@ test("renderStatusCard shows directive progress, active candidate and queue at a
   assert.match(card, /RUNNING · tur 3/)
   assert.match(card, /Aktif aday: aktif iş/)
   assert.match(card, /Kuyruk: 1 aday · Son: done iş \(done\)/)
-  assert.match(card, /speedup=2\.5/)
+  assert.match(card, /speedup: 2\.5/)
 })
 
 test("renderStatusCard distinguishes blocked (tıkandı) from waiting states", () => {
@@ -185,6 +186,12 @@ test("renderStatusCard distinguishes blocked (tıkandı) from waiting states", (
   const card = renderStatusCard(state)
   assert.match(card, /Tıkandı: Çalışma ağacı kirli/)
   assert.doesNotMatch(card, /Bekliyor:/)
+})
+
+test("notifyDedupeKey is stable per session+text and differs across sessions", () => {
+  assert.equal(notifyDedupeKey("s1", "tur bitti"), notifyDedupeKey("s1", "tur bitti"))
+  assert.notEqual(notifyDedupeKey("s1", "tur bitti"), notifyDedupeKey("s2", "tur bitti"))
+  assert.notEqual(notifyDedupeKey("s1", "tur bitti"), notifyDedupeKey("s1", "tur başladı"))
 })
 
 test("retryDelayMs backs off exponentially and respects retry-after (capped)", () => {

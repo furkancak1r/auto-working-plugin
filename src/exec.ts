@@ -60,7 +60,9 @@ export async function revertTo(cwd: string, sha: string): Promise<ExecResult> {
 }
 
 export async function commitAll(cwd: string, message: string): Promise<ExecResult> {
-  const add = await git(cwd, ["add", "-A"])
+  // Never commit plugin-owned state files, even if an earlier version of
+  // the mission left them tracked (info/exclude does not untrack files).
+  const add = await git(cwd, ["add", "-A", "--", ".", ":!.auto-working", ":!AUTO_MISSION.md", ":!AUTO_MISSION-*.md"])
   if (!add.ok) return add
   const status = await workingTreeStatus(cwd)
   if (!status.trim()) return { ok: true, stdout: "nothing to commit", stderr: "", code: 0 }

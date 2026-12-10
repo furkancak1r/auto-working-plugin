@@ -1,19 +1,22 @@
 {
   "name": "auto-working-plugin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "OpenCode V2 harness-level autonomous continuous-improvement plugin",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
     "./tui": "./src/tui.tsx",
-    "./gui-experimental": "./src/gui.cjs",
+    "./gui-experimental": "./dist/gui-experimental.cjs",
     "./rpc": "./src/rpc.ts"
   },
   "files": [
-    "src"
+    "src",
+    "dist",
+    "scripts"
   ],
   "scripts": {
-    "test": "node --test test/*.test.ts",
+    "build": "node scripts/build-gui.mjs",
+    "test": "node scripts/build-gui.mjs && node --test test/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
