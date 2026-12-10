@@ -13,7 +13,7 @@ test("gui.cjs loads in plain Node and exports setup/main + RPC contract", () => 
   assert.equal(typeof gui.default.setup, "function")
   assert.equal(typeof gui.default.main, "function")
   assert.equal(gui.AUTOWORKING_RPC.id, "auto-working")
-  assert.deepEqual(Object.keys(gui.AUTOWORKING_RPC.methods), ["getSnapshot"])
+  assert.deepEqual(Object.keys(gui.AUTOWORKING_RPC.methods), ["getSnapshot", "clearSession"])
 })
 
 test("gui is chat-first: composer pill + slash command, no side panel", () => {

@@ -38,7 +38,7 @@ import {
   workingTreeStatus,
 } from "./exec.ts"
 import { renderMissionMarkdown } from "./render.ts"
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises"
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 
 const WORKER_SYSTEM = `You are an auto-working worker. Implement exactly the single assigned improvement candidate. Do not expand scope. Never push, deploy, delete recursively, use sudo, or touch secret files. Run the verification commands you are given when asked. End with a short summary: changed files, commands run and their results, and any measured value you observed.`
@@ -1172,13 +1172,64 @@ export default Plugin.define({
           if (recentErrors.length > 20) recentErrors = recentErrors.slice(-20)
         }
       },
+      clearMission: async () => {
+        stopRequested = true
+        if (currentChildID) {
+          try {
+            await ctx.session.interrupt({ sessionID: currentChildID as never, resume: false })
+          } catch {
+            // child may already be idle
+          }
+        }
+        if (loopPromise) {
+          try {
+            await loopPromise
+          } catch {
+            // loop already terminated with the stop flag set
+          }
+        }
+        state = emptyMission()
+        state.approvalSessionID = sessionID
+        pendingForm = null
+        lastStatusCard = null
+        try {
+          await ctx.storage.remove(storageKey)
+        } catch {
+          // best effort
+        }
+        try {
+          const legacy = (await ctx.storage.get(legacyStorageKey)) as MissionState | undefined
+          if (legacy?.approvalSessionID === sessionID) {
+            await ctx.storage.remove(legacyStorageKey)
+            await rm(legacyBackupFile, { force: true }).catch(() => {})
+          }
+        } catch {
+          // best effort
+        }
+        await rm(backupFile, { force: true }).catch(() => {})
+        try {
+          await ctx.session.instructions.entry.remove({
+            sessionID: sessionID as never,
+            key: "auto-working",
+          })
+        } catch {
+          // best effort
+        }
+      },
       cleanup: async () => {
         stopRequested = true
         state.cleanShutdownAt = Date.now()
-        try {
-          await ctx.storage.set(storageKey, state as never)
-        } catch {
-          // a hard kill simply loses the marker and falls back to resume-ask
+        const pristine =
+          state.status === "idle" &&
+          state.directives.length === 0 &&
+          state.candidates.length === 0 &&
+          state.iteration === 0
+        if (!pristine) {
+          try {
+            await ctx.storage.set(storageKey, state as never)
+          } catch {
+            // a hard kill simply loses the marker and falls back to resume-ask
+          }
         }
         if (currentChildID) {
           try {
@@ -1265,6 +1316,13 @@ export default Plugin.define({
             fallback ? fallback.snapshot() : { ...emptyMission(), approvalSessionID: null },
           ),
         }
+      },
+      clearSession: async (input) => {
+        const sid = (input as { sessionID?: unknown } | undefined)?.sessionID
+        if (typeof sid !== "string" || !sid) return { ok: false }
+        const runner = await getRunner(sid)
+        await runner.clearMission()
+        return { ok: true }
       },
     })
     emitChanged = async () => {
