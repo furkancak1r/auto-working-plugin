@@ -1,0 +1,162 @@
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import {
+  createMission,
+  parseDirectives,
+  decidePermission,
+  evaluateCandidate,
+  rankQueue,
+  recordMetric,
+  refreshDirectiveProgress,
+  detectVerifyCommands,
+  isStuck,
+  parseCandidates,
+  type Candidate,
+  type LearningEntry,
+  extractAssistantText,
+  extractTextByRole,
+  parseApprovalAnswer,
+  type MissionState,
+} from "../src/core.ts"
+
+test("parseDirectives extracts multi-direction directives and numeric target", () => {
+  const dirs = parseDirectives("5 kat hızlansın, dizini düzenle, kaliteyi artır")
+  assert.equal(dirs.length, 3)
+  assert.equal(dirs[0].domain, "speed")
+  assert.deepEqual(dirs[0].target, { metric: "speedup", comparator: "gte", value: 5 })
+  assert.equal(dirs[1].domain, "organization")
+  assert.equal(dirs[2].domain, "quality")
+})
+
+test("permission policy: edit/test/commit free, push/deploy/rm/sudo/secret denied", () => {
+  assert.equal(decidePermission({ action: "edit", resources: ["/repo/src/a.ts"] }).effect, "allow")
+  assert.equal(decidePermission({ action: "shell", resources: ["npm test"] }).effect, "allow")
+  assert.equal(decidePermission({ action: "shell", resources: ["git commit -m fix"] }).effect, "allow")
+  assert.equal(decidePermission({ action: "shell", resources: ["git push origin main"] }).effect, "deny")
+  assert.equal(decidePermission({ action: "shell", resources: ["npm run deploy"] }).effect, "deny")
+  assert.equal(decidePermission({ action: "shell", resources: ["rm -rf build"] }).effect, "deny")
+  assert.equal(decidePermission({ action: "shell", resources: ["sudo systemctl restart x"] }).effect, "deny")
+  assert.equal(decidePermission({ action: "edit", resources: ["/repo/.env"] }).effect, "deny")
+  assert.equal(decidePermission({ action: "shell", resources: ["curl https://example.com"] }).effect, "ask")
+})
+
+test("evaluateCandidate: measurable regression reverts, unmeasurable passes on verify+review", () => {
+  const bad = evaluateCandidate({
+    verifyOk: true,
+    reviewOk: true,
+    metric: { name: "test_seconds", direction: "lower", before: 10, after: 12, command: null },
+  })
+  assert.equal(bad.verdict, "revert")
+  const good = evaluateCandidate({
+    verifyOk: true,
+    reviewOk: true,
+    metric: { name: "test_seconds", direction: "lower", before: 10, after: 6, command: null },
+  })
+  assert.equal(good.verdict, "pass")
+  const unmeasured = evaluateCandidate({ verifyOk: true, reviewOk: true, metric: null })
+  assert.equal(unmeasured.verdict, "pass")
+  const failedVerify = evaluateCandidate({ verifyOk: false, reviewOk: true, metric: null })
+  assert.equal(failedVerify.verdict, "fix")
+})
+
+function cand(over: Partial<Candidate>): Candidate {
+  return {
+    id: "c1",
+    title: "t",
+    domain: "speed",
+    approach: "cache parsed config at module load",
+    directiveIds: [],
+    impact: 5,
+    effort: 2,
+    risk: 2,
+    status: "queued",
+    metric: null,
+    startSHA: null,
+    note: "",
+    ...over,
+  }
+}
+
+test("rankQueue penalizes approaches similar to a failed learning entry", () => {
+  const learning: LearningEntry[] = [
+    { candidateID: "old", approach: "cache parsed config at module load", outcome: "failure", reason: "stale", ts: 1 },
+  ]
+  const state: MissionState = {
+    ...createMission("hızlansın"),
+    candidates: [
+      cand({ id: "bad", approach: "cache parsed config at module load", impact: 5 }),
+      cand({ id: "good", approach: "parallelize independent file reads", impact: 3 }),
+    ],
+    learning,
+  }
+  const ranked = rankQueue(state)
+  assert.equal(ranked[0].id, "good")
+})
+
+test("directive becomes achieved when its metric reaches the target", () => {
+  const state = createMission("5 kat hızlansın")
+  recordMetric(state, "speedup", 5.4)
+  const newly = refreshDirectiveProgress(state)
+  assert.equal(newly.length, 1)
+  assert.equal(state.directives[0].status, "achieved")
+})
+
+test("verify commands precedence: options > AGENTS.md > auto-detect", () => {
+  assert.deepEqual(
+    detectVerifyCommands({ optionCommands: ["make check"], agentsMdText: "run `npm test`", presentFiles: ["package.json"] }),
+    ["make check"],
+  )
+  assert.deepEqual(
+    detectVerifyCommands({ agentsMdText: "always run `npm test` and `npm run lint`", presentFiles: ["package.json"] }),
+    ["npm test", "npm run lint"],
+  )
+  assert.deepEqual(
+    detectVerifyCommands({
+      packageScripts: { test: "vitest", build: "tsc" },
+      presentFiles: ["package.json", "pnpm-lock.yaml"],
+    }),
+    ["pnpm test", "pnpm build"],
+  )
+})
+
+test("isStuck detects three identical consecutive errors", () => {
+  assert.equal(isStuck(["boom", " boom ", "BOOM"]), true)
+  assert.equal(isStuck(["a", "b", "a"]), false)
+  assert.equal(isStuck(["a", "a"]), false)
+})
+
+test("extractAssistantText walks assistant messages defensively", () => {
+  const messages = [
+    { info: { role: "user" }, parts: [{ type: "text", text: "do it" }] },
+    { info: { role: "assistant" }, parts: [{ type: "text", text: "done: cached config" }] },
+  ]
+  assert.equal(extractAssistantText(messages), "done: cached config")
+  assert.equal(extractAssistantText([{ role: "assistant", content: "plain" }]), "plain")
+})
+
+test("user text extraction and approval parsing (polling fallback)", () => {
+  const messages = [
+    { info: { role: "user" }, parts: [{ type: "text", text: "eski mesaj" }] },
+    { info: { role: "assistant" }, parts: [{ type: "text", text: "yanıt" }] },
+    { info: { role: "user" }, parts: [{ type: "text", text: "onay" }] },
+  ]
+  assert.equal(extractTextByRole(messages, "user", 1), "onay")
+  // Real SessionMessageInfo shape (type-discriminated, payload.text)
+  const real = [
+    { type: "user", payload: { text: "onay" } },
+    { type: "assistant", content: [{ type: "text", text: "tamam" }] },
+  ]
+  assert.equal(extractTextByRole(real, "user"), "onay")
+  assert.equal(extractAssistantText(real), "tamam")
+  assert.equal(parseApprovalAnswer("onay"), "approve")
+  assert.equal(parseApprovalAnswer("iptal et"), "reject")
+  assert.equal(parseApprovalAnswer("biraz daha düşün"), null)
+})
+
+test("parseCandidates reads a planner JSON block and clamps scores", () => {
+  const text = "here:\n```json\n[{\"title\":\"Cache config\",\"approach\":\"cache config\",\"impact\":9,\"effort\":1,\"risk\":2}]\n```"
+  const parsed = parseCandidates(text)
+  assert.equal(parsed.length, 1)
+  assert.equal(parsed[0].impact, 5)
+  assert.equal(parsed[0].status, "queued")
+})

@@ -1,0 +1,855 @@
+import { Plugin } from "@opencode/plugin"
+import { AutoWorking } from "./rpc.ts"
+import {
+  createMission,
+  decidePermission,
+  detectVerifyCommands,
+  emptyMission,
+  evaluateCandidate,
+  extractAssistantText,
+  extractTextByRole,
+  isStuck,
+  latestMetric,
+  parseApprovalAnswer,
+  parseCandidates,
+  parseDirectives,
+  rankQueue,
+  recordMetric,
+  refreshDirectiveProgress,
+  type Candidate,
+  type MissionState,
+} from "./core.ts"
+import {
+  commitAll,
+  diffSince,
+  git,
+  headSHA,
+  isGitRepo,
+  lastNumber,
+  revertTo,
+  runShell,
+  workingTreeStatus,
+} from "./exec.ts"
+import { renderMissionMarkdown } from "./render.ts"
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+
+const WORKER_SYSTEM = `You are an auto-working worker. Implement exactly the single assigned improvement candidate. Do not expand scope. Never push, deploy, delete recursively, use sudo, or touch secret files. Run the verification commands you are given when asked. End with a short summary: changed files, commands run and their results, and any measured value you observed.`
+
+const REVIEWER_SYSTEM = `You are an auto-working reviewer. You are read-only: never edit files or run mutating commands. Review the diff you are given for correctness, regressions, and scope creep against the candidate title. Your first line must be exactly APPROVE or FINDINGS. If FINDINGS, follow with short bullet points.`
+
+interface FormApiLike {
+  create(input: { sessionID: string; title: string; fields: unknown[] }): Promise<{ id: string }>
+  get(input: { sessionID: string; formID: string }): Promise<{
+    state: { status: string; answer?: Record<string, unknown>; message?: string }
+  }>
+  cancel?: (input: { sessionID: string; formID: string; message?: string }) => Promise<void>
+}
+
+const delay = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+export default Plugin.define({
+  id: "auto-working",
+  async setup(ctx) {
+    const directory = String(ctx.location.directory)
+    const options = (ctx.options ?? {}) as { verifyCommands?: unknown; maxFixAttempts?: unknown }
+    const optionVerify = Array.isArray(options.verifyCommands)
+      ? options.verifyCommands.filter((x): x is string => typeof x === "string" && x.length > 0)
+      : null
+    const maxFixAttempts =
+      typeof options.maxFixAttempts === "number" && options.maxFixAttempts >= 1
+        ? Math.floor(options.maxFixAttempts)
+        : 3
+
+    const storageKey = `mission:${directory}`
+    const backupDir = join(directory, ".auto-working")
+    const backupFile = join(backupDir, "state.json")
+
+    let state: MissionState = emptyMission()
+    let stopRequested = false
+    let loopPromise: Promise<void> | null = null
+    let approvalSessionID: string | null = null
+    let currentChildID: string | null = null
+    let pendingForm: { api: FormApiLike; sessionID: string; formID: string } | null = null
+    let recentErrors: string[] = []
+    let emitChanged: (() => Promise<void>) | null = null
+
+    function snapshot() {
+      const latest: Record<string, number> = {}
+      for (const name of new Set(state.metrics.map((m) => m.name))) {
+        const v = latestMetric(state, name)
+        if (v !== null) latest[name] = v
+      }
+      return {
+        ...state,
+        queueCandidateIDs: rankQueue(state).map((c) => c.id),
+        latestMetrics: latest,
+      }
+    }
+
+    async function persist(): Promise<void> {
+      state.updatedAt = Date.now()
+      try {
+        await ctx.storage.set(storageKey, state as never)
+      } catch {
+        // File backup below is the fallback if storage is unavailable.
+      }
+      try {
+        await mkdir(backupDir, { recursive: true })
+        await writeFile(backupFile, JSON.stringify(state, null, 2), "utf8")
+      } catch {
+        // best effort
+      }
+      if (state.directives.length > 0) {
+        try {
+          await writeFile(join(directory, "AUTO_MISSION.md"), renderMissionMarkdown(state), "utf8")
+        } catch {
+          // best effort
+        }
+      }
+      try {
+        await emitChanged?.()
+      } catch {
+        // subscribers are live-only; a missed emit is fine
+      }
+    }
+
+    async function load(): Promise<void> {
+      let loaded: unknown
+      try {
+        loaded = await ctx.storage.get(storageKey)
+      } catch {
+        loaded = undefined
+      }
+      if (!loaded) {
+        try {
+          loaded = JSON.parse(await readFile(backupFile, "utf8")) as unknown
+        } catch {
+          loaded = undefined
+        }
+      }
+      if (loaded && typeof loaded === "object") {
+        const candidate = loaded as MissionState
+        if (typeof candidate.status === "string" && Array.isArray(candidate.directives)) {
+          state = { ...emptyMission(candidate.startedAt ?? Date.now()), ...candidate }
+          if (["planning", "awaiting_approval", "running", "blocked"].includes(state.status)) {
+            state.status = "blocked"
+            state.blockedReason = "Servis yeniden başladı; devam için /auto resume çalıştır."
+          }
+        }
+      }
+    }
+
+    function isMissionFileLine(line: string): boolean {
+      return line.includes("AUTO_MISSION.md") || line.includes(".auto-working/")
+    }
+
+    function treeDirtyIgnoringMissionFiles(statusText: string): boolean {
+      return statusText
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !isMissionFileLine(l)).length > 0
+    }
+
+    async function ensureMissionIgnored(): Promise<void> {
+      // Local-only exclusion via .git/info/exclude: never dirties the tree
+      // and never touches the user's tracked .gitignore.
+      try {
+        const r = await git(directory, ["rev-parse", "--git-path", "info/exclude"])
+        if (!r.ok) return
+        const excludePath = join(directory, r.stdout.trim())
+        let current = ""
+        try {
+          current = await readFile(excludePath, "utf8")
+        } catch {
+          current = ""
+        }
+        const lines = current.split("\n").map((l) => l.trim())
+        const wanted = [".auto-working/", "AUTO_MISSION.md"].filter((w) => !lines.includes(w))
+        if (wanted.length > 0) {
+          const sep = current === "" || current.endsWith("\n") ? "" : "\n"
+          await writeFile(excludePath, `${current}${sep}${wanted.join("\n")}\n`, "utf8")
+        }
+      } catch {
+        // best effort
+      }
+    }
+
+    async function notify(text: string): Promise<void> {
+      if (!approvalSessionID) return
+      try {
+        await ctx.session.synthetic({ sessionID: approvalSessionID as never, text: `[auto-working] ${text}` })
+      } catch {
+        // session may be gone; panel still shows the state
+      }
+    }
+
+    async function sessionMessages(sessionID: string): Promise<unknown[]> {
+      try {
+        return (await ctx.session.context({ sessionID: sessionID as never })) as unknown[]
+      } catch {
+        return []
+      }
+    }
+
+    function formApi(): FormApiLike | null {
+      const raw = (ctx.session as unknown as { form?: FormApiLike }).form
+      return raw && typeof raw.create === "function" && typeof raw.get === "function" ? raw : null
+    }
+
+    /**
+     * Ask the human a question in the approval session. Uses a form when the
+     * host exposes one (newer hosts); otherwise falls back to a synthetic
+     * prompt and polling for the next user reply in that session.
+     */
+    async function askHuman(question: string, mode: "approval" | "text"): Promise<string | null> {
+      if (!approvalSessionID) return null
+      const sessionID = approvalSessionID
+
+      const api = formApi()
+      if (api) {
+        try {
+          const fields =
+            mode === "approval"
+              ? [
+                  { key: "approve", type: "boolean", title: "Planı onaylıyor musun?", required: true },
+                  { key: "note", type: "string", title: "Not (opsiyonel)", required: false },
+                ]
+              : [{ key: "answer", type: "string", title: question, required: true }]
+          const form = await api.create({ sessionID, title: "auto-working", fields })
+          pendingForm = { api, sessionID, formID: form.id }
+          while (!stopRequested) {
+            const detail = await api.get({ sessionID, formID: form.id })
+            if (detail.state.status === "answered") {
+              pendingForm = null
+              const answer = detail.state.answer ?? {}
+              if (mode === "approval") return answer.approve === true ? "onay" : "iptal"
+              const value = answer.answer
+              return typeof value === "string" && value.trim() ? value.trim() : "devam"
+            }
+            if (detail.state.status === "cancelled") {
+              pendingForm = null
+              return mode === "approval" ? "iptal" : null
+            }
+            await delay(1500)
+          }
+          pendingForm = null
+          return null
+        } catch {
+          // fall through to the polling path
+        }
+      }
+
+      const beforeMessages = await sessionMessages(sessionID)
+      const baselineCount = beforeMessages.length
+      await notify(question)
+      let remindedFor = ""
+      while (!stopRequested) {
+        const messages = await sessionMessages(sessionID)
+        const text = extractTextByRole(messages, "user", baselineCount).trim()
+        if (text) {
+          if (mode === "text") return text
+          const parsed = parseApprovalAnswer(text)
+          if (parsed === "approve") return "onay"
+          if (parsed === "reject") return "iptal"
+          if (text !== remindedFor) {
+            remindedFor = text
+            await notify("Onay için 'onay', durdurmak için 'iptal' yazman yeterli.")
+          }
+        }
+        await delay(1500)
+      }
+      return null
+    }
+
+    async function runChild(agent: string, title: string, promptText: string): Promise<string> {
+      const child = await ctx.session.create({ title: `auto: ${title}`, agent })
+      const childID = String((child as { id?: unknown }).id ?? "")
+      if (!childID) return ""
+      currentChildID = childID
+      try {
+        await ctx.session.prompt({ sessionID: childID as never, text: promptText })
+        await ctx.session.wait({ sessionID: childID as never })
+        await delay(300)
+        let text = extractAssistantText(await sessionMessages(childID))
+        if (!text && !stopRequested) {
+          await ctx.session.prompt({
+            sessionID: childID as never,
+            text: "Finish now and reply with only your short result summary.",
+          })
+          await ctx.session.wait({ sessionID: childID as never })
+          await delay(300)
+          text = extractAssistantText(await sessionMessages(childID))
+        }
+        return text
+      } finally {
+        currentChildID = null
+        try {
+          await ctx.session.remove({ sessionID: childID as never })
+        } catch {
+          // keep the transcript if removal is unavailable
+        }
+      }
+    }
+
+    async function detectVerify(): Promise<string[]> {
+      const presentFiles = await readdir(directory).catch(() => [] as string[])
+      const agentsMd = await readFile(join(directory, "AGENTS.md"), "utf8").catch(() => null)
+      let scripts: Record<string, string> | null = null
+      try {
+        const pkg = JSON.parse(await readFile(join(directory, "package.json"), "utf8")) as {
+          scripts?: Record<string, string>
+        }
+        scripts = pkg.scripts ?? null
+      } catch {
+        scripts = null
+      }
+      return detectVerifyCommands({
+        optionCommands: optionVerify,
+        agentsMdText: agentsMd,
+        packageScripts: scripts,
+        presentFiles,
+      })
+    }
+
+    function plannerPrompt(mode: "initial" | "rescan"): string {
+      const directives = state.directives
+        .map((d, i) => `${i + 1}. ${d.text} [domain=${d.domain}]`)
+        .join("\n")
+      const failures = state.learning
+        .filter((e) => e.outcome === "failure")
+        .map((e) => `- ${e.approach}: ${e.reason}`)
+        .join("\n")
+      const existing = state.candidates.map((c) => `- ${c.title} (${c.status})`).join("\n")
+      return [
+        `You are planning improvement candidates for the repository at ${directory}.`,
+        mode === "initial"
+          ? "This is the initial planning pass."
+          : "The candidate queue ran empty. Scan again within the same directive domains and propose fresh candidates.",
+        "",
+        "User directives:",
+        directives,
+        "",
+        "Failed approaches that must NOT be retried:",
+        failures || "(none)",
+        "",
+        "Existing candidates:",
+        existing || "(none)",
+        "",
+        "Explore the repository (read-only) and return ONLY a ```json array of 3-8 candidate objects. No other text.",
+        'Each object: {"title": string, "domain": "speed"|"quality"|"organization"|"general", "approach": short stable summary of the technique, "impact": 1-5, "effort": 1-5, "risk": 1-5, "directiveIds": [], "metric": {"name": string, "direction": "lower"|"higher", "command": shell command whose stdout last number is the value, "before": null, "after": null} | null, "note": string}',
+        "For speed candidates, prefer a metric command that prints a duration in seconds (lower is better), e.g. timing the test suite. Set metric to null only when the improvement is genuinely unmeasurable (e.g. folder organization).",
+      ].join("\n")
+    }
+
+    function adoptCandidates(parsed: Candidate[]): number {
+      let added = 0
+      const existingTitles = new Set(state.candidates.map((c) => c.title.toLowerCase().trim()))
+      for (const c of parsed) {
+        if (existingTitles.has(c.title.toLowerCase().trim())) continue
+        c.directiveIds = c.directiveIds.filter((id) => state.directives.some((d) => d.id === id))
+        if (c.directiveIds.length === 0) {
+          const match = state.directives.find((d) => d.domain === c.domain) ?? state.directives[0]
+          if (match) c.directiveIds = [match.id]
+        }
+        state.candidates.push(c)
+        existingTitles.add(c.title.toLowerCase().trim())
+        added += 1
+      }
+      return added
+    }
+
+    async function measure(command: string | null): Promise<number | null> {
+      if (!command) return null
+      const r = await runShell(command, directory, 180_000)
+      return r.ok ? lastNumber(r.stdout) : null
+    }
+
+    async function measureBaselines(candidates: Candidate[]): Promise<void> {
+      for (const c of candidates) {
+        if (c.metric?.command && c.metric.before === null) {
+          const value = await measure(c.metric.command)
+          if (value !== null) {
+            c.metric.before = value
+            recordMetric(state, c.metric.name, value)
+          }
+        }
+      }
+    }
+
+    async function planningPhase(): Promise<void> {
+      await ensureMissionIgnored()
+      if (state.verifyCommands.length === 0) state.verifyCommands = await detectVerify()
+      const text = await runChild("auto-worker", "planning", plannerPrompt("initial"))
+      const added = adoptCandidates(parseCandidates(text))
+      await measureBaselines(state.candidates.filter((c) => c.status === "queued"))
+      state.status = "awaiting_approval"
+      state.blockedReason = added === 0 ? "Planner aday üretemedi." : null
+      await persist()
+    }
+
+    async function scanPhase(): Promise<number> {
+      const text = await runChild("auto-worker", "rescan", plannerPrompt("rescan"))
+      const added = adoptCandidates(parseCandidates(text))
+      await measureBaselines(state.candidates.filter((c) => c.status === "queued"))
+      await persist()
+      return added
+    }
+
+    async function commitCandidate(candidate: Candidate): Promise<boolean> {
+      candidate.status = "done"
+      state.learning.push({
+        candidateID: candidate.id,
+        approach: candidate.approach,
+        outcome: "success",
+        reason: candidate.note || "verification, review and metric passed",
+        ts: Date.now(),
+      })
+      const m = candidate.metric
+      if (m && m.before !== null && m.after !== null) {
+        recordMetric(state, m.name, m.after)
+        const linked = state.directives.filter(
+          (d) => d.target?.metric === "speedup" && (candidate.directiveIds.includes(d.id) || d.domain === candidate.domain),
+        )
+        if (linked.length > 0 && m.name !== "speedup" && m.after > 0 && m.before > 0) {
+          const speedup = m.direction === "lower" ? m.before / m.after : m.after / m.before
+          recordMetric(state, "speedup", Number(speedup.toFixed(3)))
+        }
+      }
+      refreshDirectiveProgress(state)
+      await persist()
+      if (candidate.startSHA) {
+        const r = await commitAll(directory, `auto-working: ${candidate.title}`)
+        if (!r.ok) {
+          candidate.status = "failed"
+          candidate.note = `commit failed: ${(r.stderr || r.stdout).trim().slice(0, 300)}`
+          await revertTo(directory, candidate.startSHA)
+          state.learning.push({
+            candidateID: candidate.id,
+            approach: candidate.approach,
+            outcome: "failure",
+            reason: candidate.note,
+            ts: Date.now(),
+          })
+          await persist()
+          return false
+        }
+      }
+      return true
+    }
+
+    async function revertCandidate(candidate: Candidate, reason: string): Promise<void> {
+      if (candidate.startSHA) await revertTo(directory, candidate.startSHA)
+      candidate.status = "reverted"
+      candidate.note = reason
+      state.learning.push({
+        candidateID: candidate.id,
+        approach: candidate.approach,
+        outcome: "failure",
+        reason,
+        ts: Date.now(),
+      })
+      await persist()
+    }
+
+    async function runOneIteration(): Promise<boolean> {
+      refreshDirectiveProgress(state)
+      let ranked = rankQueue(state)
+      if (ranked.length === 0) {
+        const added = await scanPhase()
+        ranked = rankQueue(state)
+        if (ranked.length === 0) {
+          void added
+          const allAchieved = state.directives.every((d) => d.status === "achieved")
+          if (allAchieved) {
+            state.status = "awaiting_directive"
+            state.blockedReason = null
+            await persist()
+            await notify("Tüm direktif hedefleri tamamlandı. Yeni yön için /auto add kullanabilirsin.")
+            return false
+          }
+          state.status = "blocked"
+          state.blockedReason = "Aktif direktifler için yeni aday bulunamadı."
+          await persist()
+          const answer = await askHuman(
+            "auto-working: Aktif direktifler için yeni iyileştirme adayı bulamadım. Yeni bir yön yaz ya da 'iptal' diyerek beklemeye al.",
+            "text",
+          )
+          if (!answer || parseApprovalAnswer(answer) === "reject") {
+            state.status = "awaiting_directive"
+            state.blockedReason = null
+            await persist()
+            return false
+          }
+          for (const d of parseDirectives(answer)) {
+            if (!state.directives.some((x) => x.text === d.text)) state.directives.push(d)
+          }
+          state.status = "running"
+          state.blockedReason = null
+          await persist()
+          return true
+        }
+      }
+
+      const candidate = ranked[0]
+      await ensureMissionIgnored()
+      const inRepo = await isGitRepo(directory)
+      if (inRepo) {
+        const tree = await workingTreeStatus(directory)
+        if (treeDirtyIgnoringMissionFiles(tree)) {
+          state.status = "blocked"
+          state.blockedReason = "Çalışma ağacı kirli; aday temiz ağaç gerektirir."
+          await persist()
+          await notify(
+            "Çalışma ağacı kirli olduğu için aday başlatılamadı. Değişikliklerini düzenleyip /auto resume ile devam edebilirsin.",
+          )
+          return false
+        }
+        candidate.startSHA = await headSHA(directory)
+      }
+
+      candidate.status = "running"
+      state.currentCandidateID = candidate.id
+      state.iteration += 1
+      state.blockedReason = null
+      recentErrors = []
+
+      let metricBefore: number | null = candidate.metric?.before ?? null
+      if (candidate.metric?.command) {
+        const measured = await measure(candidate.metric.command)
+        if (measured !== null) metricBefore = measured
+      }
+      await persist()
+      await notify(`Tur ${state.iteration}: "${candidate.title}" başladı.`)
+
+      let fixAttempts = 0
+      let fixContext = ""
+      for (;;) {
+        if (stopRequested) return false
+        const workerText = await runChild(
+          "auto-worker",
+          candidate.title,
+          [
+            `Implement exactly this improvement candidate in ${directory}.`,
+            `Title: ${candidate.title}`,
+            `Approach: ${candidate.approach}`,
+            candidate.note ? `Note: ${candidate.note}` : "",
+            fixContext ? `\nPrevious attempt failed. Fix these problems:\n${fixContext}` : "",
+            "",
+            "Rules: only this candidate; no scope creep; never push/deploy/delete recursively/use sudo/touch secrets.",
+            state.verifyCommands.length > 0
+              ? `Verification commands (an independent runner will also execute them): ${state.verifyCommands.join(" ; ")}`
+              : "No verification commands were detected for this repository.",
+            candidate.metric
+              ? `Measurement: the plugin measures "${candidate.metric.name}" (${candidate.metric.direction} is better) before/after itself; if you run it too, report the number you saw.`
+              : "This candidate has no metric; correctness evidence is tests + review.",
+            "",
+            "End your reply with a short summary of changed files and results.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        )
+        void workerText
+
+        const verifyLines: string[] = []
+        let verifyOk = true
+        for (const cmd of state.verifyCommands) {
+          const r = await runShell(cmd, directory)
+          verifyLines.push(`$ ${cmd}\n${(r.ok ? r.stdout : r.stderr || r.stdout).trim().slice(-1500) || "(no output)"} [exit ${r.code}]`)
+          if (!r.ok) verifyOk = false
+        }
+        const verifySummary = verifyLines.join("\n\n") || "(no verification commands detected)"
+
+        let metricAfter: number | null = null
+        if (candidate.metric?.command) metricAfter = await measure(candidate.metric.command)
+        if (candidate.metric) {
+          candidate.metric.before = metricBefore
+          candidate.metric.after = metricAfter
+        }
+
+        const diff = inRepo ? await diffSince(directory, candidate.startSHA) : "(no git repository)"
+        const reviewText = await runChild(
+          "auto-reviewer",
+          `review ${candidate.title}`,
+          [
+            `Review this candidate diff. Candidate: ${candidate.title}`,
+            `Approach: ${candidate.approach}`,
+            `Verification output:\n${verifySummary.slice(0, 4000)}`,
+            "",
+            "Diff:",
+            diff.slice(0, 30000) || "(empty diff)",
+            "",
+            "First line must be exactly APPROVE or FINDINGS.",
+          ].join("\n"),
+        )
+        const head = reviewText.slice(0, 400).toLowerCase()
+        const reviewOk = head.includes("approve") && !head.includes("findings")
+
+        const verdict = evaluateCandidate({ verifyOk, reviewOk, metric: candidate.metric })
+        if (verdict.verdict === "pass") {
+          await commitCandidate(candidate)
+          state.currentCandidateID = null
+          await persist()
+          await notify(`Tur ${state.iteration} tamamlandı: "${candidate.title}" commit'lendi.`)
+          return true
+        }
+        if (verdict.verdict === "revert") {
+          await revertCandidate(candidate, verdict.reason)
+          state.currentCandidateID = null
+          await notify(`Tur ${state.iteration}: "${candidate.title}" ölçülemediği/gerilediği için geri alındı (${verdict.reason}).`)
+          return true
+        }
+
+        recentErrors.push(verdict.reason)
+        if (fixAttempts >= maxFixAttempts || isStuck(recentErrors)) {
+          await revertCandidate(
+            candidate,
+            `düzeltme hakkı doldu veya aynı hata tekrar etti: ${verdict.reason}`,
+          )
+          state.currentCandidateID = null
+          await notify(`Tur ${state.iteration}: "${candidate.title}" düzeltilemedi, geri alındı.`)
+          return true
+        }
+        fixAttempts += 1
+        fixContext = [
+          `Problem: ${verdict.reason}`,
+          verifyOk ? "" : `Verification failures:\n${verifySummary.slice(0, 4000)}`,
+          reviewOk ? "" : `Reviewer:\n${reviewText.slice(0, 3000)}`,
+        ]
+          .filter(Boolean)
+          .join("\n")
+        await persist()
+      }
+    }
+
+    async function runLoop(): Promise<void> {
+      for (;;) {
+        if (stopRequested || state.status === "stopped") return
+        if (state.status === "planning") {
+          await planningPhase()
+          continue
+        }
+        if (state.status === "awaiting_approval") {
+          const summary = [
+            "auto-working planı hazır:",
+            ...state.directives.map((d) => `- ${d.text}${d.target ? ` (hedef: ${d.target.metric} ${d.target.comparator} ${d.target.value})` : ""}`),
+            "",
+            `Adaylar (${state.candidates.length}):`,
+            ...state.candidates.slice(0, 8).map((c) => `- ${c.title} [${c.domain}]`),
+            "",
+            `Doğrulama komutları: ${state.verifyCommands.join(" ; ") || "(yok)"}`,
+            "Başlamak için 'onay' yaz, vazgeçmek için 'iptal' yaz.",
+          ].join("\n")
+          const answer = await askHuman(summary, "approval")
+          if (stopRequested) return
+          if (answer !== "onay") {
+            state.status = "stopped"
+            await persist()
+            await notify("Plan onaylanmadı; mission durduruldu. /auto ile yeniden başlatabilirsin.")
+            return
+          }
+          state.status = "running"
+          state.blockedReason = null
+          await persist()
+          continue
+        }
+        if (state.status !== "running") return
+        const progressed = await runOneIteration()
+        if (!progressed || stopRequested) return
+        await delay(200)
+      }
+    }
+
+    function launchLoop(): void {
+      if (loopPromise) return
+      loopPromise = runLoop()
+        .catch(async (err) => {
+          state.lastError = err instanceof Error ? err.message : String(err)
+          if (!stopRequested) {
+            state.status = "blocked"
+            state.blockedReason = `Beklenmedik hata: ${state.lastError}`
+            await persist().catch(() => {})
+          }
+        })
+        .finally(() => {
+          loopPromise = null
+        })
+      void loopPromise
+    }
+
+    function statusSummary(): string {
+      const lines = [
+        `durum: ${state.status}`,
+        `iterasyon: ${state.iteration}`,
+        `direktif: ${state.directives.map((d) => `${d.text} [${d.status}]`).join("; ") || "(yok)"}`,
+        `kuyruk: ${rankQueue(state).length} aday`,
+        `son adaylar: ${state.candidates.slice(-3).map((c) => `${c.title}=${c.status}`).join("; ") || "(yok)"}`,
+      ]
+      if (state.blockedReason) lines.push(`blocked: ${state.blockedReason}`)
+      if (state.lastError) lines.push(`son hata: ${state.lastError}`)
+      return lines.join("\n")
+    }
+
+    async function handleCommand(sessionID: string, rawText: string): Promise<void> {
+      approvalSessionID = sessionID
+      const text = (rawText ?? "").trim()
+      const lower = text.toLowerCase()
+      const sub = (word: string) => lower === word || lower.startsWith(`${word} `) || lower.startsWith(`${word}\n`)
+      const rest = (word: string) => text.slice(word.length).trim()
+
+      if (sub("stop")) {
+        stopRequested = true
+        state.status = "stopped"
+        if (currentChildID) {
+          try {
+            await ctx.session.interrupt({ sessionID: currentChildID as never, resume: false })
+          } catch {
+            // child may already be idle
+          }
+        }
+        if (pendingForm?.api.cancel) {
+          try {
+            await pendingForm.api.cancel({
+              sessionID: pendingForm.sessionID,
+              formID: pendingForm.formID,
+              message: "auto-working durduruldu",
+            })
+          } catch {
+            // form may already be settled
+          }
+          pendingForm = null
+        }
+        await persist()
+        await notify("Durduruldu. /auto resume ile kaldığı yerden devam edebilirsin.")
+        return
+      }
+      if (sub("status")) {
+        await notify(`\n${statusSummary()}`)
+        return
+      }
+      if (sub("resume")) {
+        stopRequested = false
+        for (const c of state.candidates) if (c.status === "running") c.status = "queued"
+        state.currentCandidateID = null
+        if (state.directives.length === 0) {
+          await notify("Devam edilecek mission yok. Önce /auto <direktifler> ile başlat.")
+          return
+        }
+        state.status = state.candidates.length > 0 ? "running" : "planning"
+        state.blockedReason = null
+        await persist()
+        await notify("Mission devam ettiriliyor.")
+        launchLoop()
+        return
+      }
+      if (sub("add")) {
+        const added = parseDirectives(rest("add"))
+        for (const d of added) {
+          if (!state.directives.some((x) => x.text === d.text)) state.directives.push(d)
+        }
+        await persist()
+        await notify(`Yeni direktif kuyruğa eklendi: ${added.map((d) => d.text).join(", ") || "(boş)"}`)
+        if (state.status === "awaiting_directive" && !stopRequested) {
+          state.status = "running"
+          await persist()
+          launchLoop()
+        }
+        return
+      }
+
+      // Steering while a mission is active behaves like /auto add.
+      if (["planning", "awaiting_approval", "running", "blocked"].includes(state.status) && state.directives.length > 0) {
+        const added = parseDirectives(text || "repoyu sürekli iyileştir")
+        for (const d of added) {
+          if (!state.directives.some((x) => x.text === d.text)) state.directives.push(d)
+        }
+        await persist()
+        await notify(`Direktif eklendi: ${added.map((d) => d.text).join(", ")}`)
+        return
+      }
+
+      stopRequested = false
+      state = createMission(text || "repoyu ölçülebilir şekilde sürekli iyileştir")
+      state.verifyCommands = []
+      await persist()
+      await notify("Mission planlanıyor; adaylar çıkarılınca onay isteyeceğim.")
+      launchLoop()
+    }
+
+    await load()
+    await persist()
+
+    await ctx.agent.transform((editor) => {
+      editor.update("auto-worker", (agent) => {
+        agent.description = "auto-working worker: implements one assigned improvement candidate"
+        agent.mode = "subagent"
+        agent.system = WORKER_SYSTEM
+      })
+      editor.update("auto-reviewer", (agent) => {
+        agent.description = "auto-working reviewer: read-only diff review (APPROVE/FINDINGS)"
+        agent.mode = "subagent"
+        agent.system = REVIEWER_SYSTEM
+        agent.permissions = [
+          { action: "edit", resource: "**", effect: "deny" },
+          { action: "write", resource: "**", effect: "deny" },
+          { action: "shell", resource: "**", effect: "deny" },
+          { action: "bash", resource: "**", effect: "deny" },
+        ]
+      })
+    })
+
+    await ctx.command.transform((editor) => {
+      editor.add({
+        name: "auto",
+        description:
+          "auto-working: sürekli iyileştirme başlat/durdur/durum/devam/ekle. Kullanım: /auto <direktifler> | stop | status | resume | add <yeni yön>",
+        execute: async ({ sessionID, prompt }) => {
+          await handleCommand(String(sessionID), typeof prompt.text === "string" ? prompt.text : "")
+        },
+      })
+    })
+
+    await ctx.permission.hook("evaluate", (event) => {
+      if (
+        !["planning", "awaiting_approval", "running", "blocked"].includes(state.status)
+      ) {
+        return
+      }
+      const action = event.action.toLowerCase()
+      if (
+        event.agent === "auto-reviewer" &&
+        ["edit", "write", "shell", "bash"].includes(action)
+      ) {
+        event.effect = "deny"
+        event.message = "auto-reviewer yalnızca okur"
+        return
+      }
+      const decision = decidePermission({ action: event.action, resources: event.resources })
+      if (decision.effect !== "ask") {
+        event.effect = decision.effect
+        event.message = decision.reason
+      }
+    })
+
+    await ctx.tool.hook("execute.after", (event) => {
+      if (event.status === "error") {
+        recentErrors.push(event.error instanceof Error ? event.error.message : "tool error")
+        if (recentErrors.length > 20) recentErrors = recentErrors.slice(-20)
+      }
+    })
+
+    const registration = await ctx.rpc.register(AutoWorking, {
+      getSnapshot: async () => ({ snapshotJson: JSON.stringify(snapshot()) }),
+    })
+    emitChanged = async () => {
+      await registration.events.emit("changed", {})
+    }
+
+    return () => {
+      stopRequested = true
+      if (currentChildID) {
+        void ctx.session.interrupt({ sessionID: currentChildID as never, resume: false }).catch(() => {})
+      }
+    }
+  },
+})

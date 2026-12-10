@@ -1,0 +1,33 @@
+{
+  "name": "auto-working-plugin",
+  "version": "0.1.0",
+  "description": "OpenCode V2 harness-level autonomous continuous-improvement plugin",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.tsx",
+    "./rpc": "./src/rpc.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.3.0"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
+  "devDependencies": {
+    "@opentui/core": "0.9.17",
+    "@opentui/solid": "0.9.17",
+    "@types/node": "26.6.11",
+    "solid-js": "1.9.10",
+    "typescript": "5.9.3"
+  }
+}

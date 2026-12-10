@@ -1,0 +1,495 @@
+/**
+ * Pure logic for the auto-working plugin: state shapes, directive parsing,
+ * candidate scoring, permission policy, measurement verdicts and learning.
+ * No `@opencode/plugin` imports here so this module is unit-testable with
+ * plain `node --test`.
+ */
+
+export type MissionStatus =
+  | "idle"
+  | "planning"
+  | "awaiting_approval"
+  | "running"
+  | "blocked"
+  | "awaiting_directive"
+  | "stopped"
+
+export type DirectiveDomain = "speed" | "quality" | "organization" | "general"
+
+export interface DirectiveTarget {
+  /** Metric name used in the trend series, e.g. "speedup". */
+  metric: string
+  comparator: "gte" | "lte"
+  value: number
+}
+
+export interface Directive {
+  id: string
+  text: string
+  domain: DirectiveDomain
+  target: DirectiveTarget | null
+  status: "active" | "achieved"
+}
+
+export type CandidateStatus = "queued" | "running" | "done" | "failed" | "reverted"
+
+export interface CandidateMetric {
+  name: string
+  /** "lower" is better (test duration), "higher" is better (throughput). */
+  direction: "lower" | "higher"
+  before: number | null
+  after: number | null
+  /** Shell command whose stdout's last number is the measured value. */
+  command: string | null
+}
+
+export interface Candidate {
+  id: string
+  title: string
+  domain: DirectiveDomain
+  /** Short normalized summary of the approach; learning matches on this. */
+  approach: string
+  directiveIds: string[]
+  impact: number
+  effort: number
+  risk: number
+  status: CandidateStatus
+  metric: CandidateMetric | null
+  /** SHA the working tree was clean at when this candidate started. */
+  startSHA: string | null
+  note: string
+}
+
+export interface LearningEntry {
+  candidateID: string
+  approach: string
+  outcome: "success" | "failure"
+  reason: string
+  ts: number
+}
+
+export interface MetricPoint {
+  ts: number
+  name: string
+  value: number
+}
+
+export interface MissionState {
+  status: MissionStatus
+  directives: Directive[]
+  candidates: Candidate[]
+  currentCandidateID: string | null
+  iteration: number
+  metrics: MetricPoint[]
+  learning: LearningEntry[]
+  blockedReason: string | null
+  lastError: string | null
+  verifyCommands: string[]
+  startedAt: number
+  updatedAt: number
+}
+
+export type MissionSnapshot = MissionState
+
+let counter = 0
+function uid(prefix: string): string {
+  counter += 1
+  return `${prefix}-${Date.now().toString(36)}-${counter}`
+}
+
+export function emptyMission(now = Date.now()): MissionState {
+  return {
+    status: "idle",
+    directives: [],
+    candidates: [],
+    currentCandidateID: null,
+    iteration: 0,
+    metrics: [],
+    learning: [],
+    blockedReason: null,
+    lastError: null,
+    verifyCommands: [],
+    startedAt: now,
+    updatedAt: now,
+  }
+}
+
+function domainOf(text: string): DirectiveDomain {
+  const t = text.toLowerCase()
+  if (/hız|speed|perf|yavaş|slow|hizli|fast/.test(t)) return "speed"
+  if (/düzen|organiz|klasör|dizin|yapılandır|restructure|refactor.*yapı/.test(t)) return "organization"
+  if (/kalite|quality|test.*kapsam|coverage|lint|temiz kod|clean code/.test(t)) return "quality"
+  return "general"
+}
+
+/** Deterministic target extraction: "5 kat" / "5x" / "5 katına". */
+export function extractTarget(text: string): DirectiveTarget | null {
+  const m = text.match(/(\d+(?:[.,]\d+)?)\s*(?:kat|x\b)/i)
+  if (!m) return null
+  const value = Number(m[1].replace(",", "."))
+  if (!Number.isFinite(value) || value <= 0) return null
+  return { metric: "speedup", comparator: "gte", value }
+}
+
+export function parseDirectives(text: string, now = Date.now()): Directive[] {
+  const parts = text
+    .split(/[,;\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const source = parts.length > 0 ? parts : [text.trim()].filter(Boolean)
+  return source.map((part) => ({
+    id: uid("dir"),
+    text: part,
+    domain: domainOf(part),
+    target: extractTarget(part),
+    status: "active" as const,
+  }))
+  void now
+}
+
+export function createMission(directiveText: string, now = Date.now()): MissionState {
+  const state = emptyMission(now)
+  state.directives = parseDirectives(directiveText, now)
+  state.status = "planning"
+  return state
+}
+
+/** Normalize an approach summary so learning matches are stable. */
+export function approachKey(approach: string): string {
+  return approach
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .replace(/\s+/g, " ")
+}
+
+function tokenOverlap(a: string, b: string): number {
+  const sa = new Set(approachKey(a).split(" ").filter(Boolean))
+  const sb = new Set(approachKey(b).split(" ").filter(Boolean))
+  if (sa.size === 0 || sb.size === 0) return 0
+  let shared = 0
+  for (const t of sa) if (sb.has(t)) shared += 1
+  return shared / Math.min(sa.size, sb.size)
+}
+
+/** A failed approach with high token overlap must not be retried. */
+export function hasFailedSimilarApproach(candidate: Candidate, learning: LearningEntry[]): boolean {
+  return learning.some(
+    (e) => e.outcome === "failure" && tokenOverlap(e.approach, candidate.approach) >= 0.7,
+  )
+}
+
+export function scoreCandidate(candidate: Candidate, learning: LearningEntry[]): number {
+  let score = candidate.impact * 2 - candidate.effort - candidate.risk
+  if (hasFailedSimilarApproach(candidate, learning)) score -= 100
+  if (
+    learning.some(
+      (e) => e.outcome === "success" && tokenOverlap(e.approach, candidate.approach) >= 0.7,
+    )
+  ) {
+    score += 2
+  }
+  return score
+}
+
+/** Rank queued candidates; called fresh every iteration (dynamic queue). */
+export function rankQueue(state: MissionState): Candidate[] {
+  return state.candidates
+    .filter((c) => c.status === "queued")
+    .map((c) => ({ c, score: scoreCandidate(c, state.learning) }))
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.c)
+}
+
+export function latestMetric(state: MissionState, name: string): number | null {
+  for (let i = state.metrics.length - 1; i >= 0; i -= 1) {
+    if (state.metrics[i].name === name) return state.metrics[i].value
+  }
+  return null
+}
+
+export function recordMetric(state: MissionState, name: string, value: number, ts = Date.now()): void {
+  state.metrics.push({ ts, name, value })
+  state.updatedAt = ts
+}
+
+/** Update directive statuses from current metric values. Returns newly achieved directives. */
+export function refreshDirectiveProgress(state: MissionState): Directive[] {
+  const newly: Directive[] = []
+  for (const d of state.directives) {
+    if (!d.target || d.status === "achieved") continue
+    const current = latestMetric(state, d.target.metric)
+    if (current === null) continue
+    const hit = d.target.comparator === "gte" ? current >= d.target.value : current <= d.target.value
+    if (hit) {
+      d.status = "achieved"
+      newly.push(d)
+    }
+  }
+  return newly
+}
+
+export type CandidateVerdict =
+  | { verdict: "pass"; reason: string }
+  | { verdict: "fix"; reason: string }
+  | { verdict: "revert"; reason: string }
+
+/**
+ * Decide a finished candidate. Measurable candidates must show a real
+ * improvement; unmeasurable ones pass on verify + review alone.
+ */
+export function evaluateCandidate(input: {
+  verifyOk: boolean
+  reviewOk: boolean
+  metric: CandidateMetric | null
+}): CandidateVerdict {
+  if (!input.verifyOk) return { verdict: "fix", reason: "verification commands failed" }
+  if (!input.reviewOk) return { verdict: "fix", reason: "reviewer reported findings" }
+  const m = input.metric
+  if (m && m.before !== null && m.after !== null) {
+    if (m.direction === "lower" && m.after >= m.before)
+      return { verdict: "revert", reason: `metric ${m.name} did not improve (${m.before} -> ${m.after})` }
+    if (m.direction === "higher" && m.after <= m.before)
+      return { verdict: "revert", reason: `metric ${m.name} did not improve (${m.before} -> ${m.after})` }
+  }
+  return { verdict: "pass", reason: "verification, review and (if measurable) metric all pass" }
+}
+
+/** Same-error loop guard: identical normalized errors back to back. */
+export function isStuck(errors: string[]): boolean {
+  if (errors.length < 3) return false
+  const norm = (s: string) => s.toLowerCase().trim().replace(/\s+/g, " ").slice(0, 200)
+  const last = errors.slice(-3).map(norm)
+  return last[0] === last[1] && last[1] === last[2]
+}
+
+export type PermissionEffect = "allow" | "deny" | "ask"
+
+const DENY_PATTERNS: { re: RegExp; reason: string }[] = [
+  { re: /\bgit\s+push\b/, reason: "git push is never autonomous" },
+  { re: /\b(deploy|vercel\b.*deploy|netlify\s+deploy|kubectl\s+apply|helm\s+upgrade|serverless\s+deploy|sls\s+deploy)\b/, reason: "deploys are never autonomous" },
+  { re: /\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r/, reason: "recursive force delete is denied" },
+  { re: /\bsudo\b/, reason: "sudo is denied" },
+  { re: /(^|[\s/])\.env(\.|$|\s)|id_rsa|\.pem\b|credentials|~\/\.ssh\//, reason: "secret files are denied" },
+]
+
+const SECRET_RESOURCE = /(^|[\s/])\.env(\.|$|\s)|id_rsa|\.pem$|credentials|\.ssh\//
+
+const ALLOW_SHELL: RegExp[] = [
+  /\bgit\s+(add|commit|status|diff|log|rev-parse|rev-list|show|branch)\b/,
+  /\b(npm|pnpm|yarn|bun)\s+(test|run\s+(lint|test|check|typecheck|build))\b/,
+  /\b(go\s+test|cargo\s+(test|check|build)|pytest|python3?\s+-m\s+pytest|make\s+(test|check|lint|build))\b/,
+  /\b(tsc|eslint|prettier|biome|ruff|golangci-lint)\b/,
+]
+
+/**
+ * Deterministic permission policy (spec: edit/shell-test/commit free;
+ * push/deploy/rm/sudo/secrets denied; everything else asks a human).
+ */
+export function decidePermission(input: {
+  action: string
+  resources: readonly string[]
+}): { effect: PermissionEffect; reason: string } {
+  const text = input.resources.join(" ")
+  const action = input.action.toLowerCase()
+
+  if (SECRET_RESOURCE.test(text)) return { effect: "deny", reason: "secret file access is denied" }
+
+  for (const p of DENY_PATTERNS) {
+    if (p.re.test(text)) return { effect: "deny", reason: p.reason }
+  }
+
+  if (["read", "edit", "write", "grep", "glob", "list"].includes(action)) {
+    return { effect: "allow", reason: "code read/edit is free in auto-working" }
+  }
+
+  if (action === "shell" || action === "bash" || action === "external_directory") {
+    if (ALLOW_SHELL.some((re) => re.test(text))) {
+      return { effect: "allow", reason: "test/lint/build/git-read commands are free" }
+    }
+    return { effect: "ask", reason: "unclassified shell command needs human approval" }
+  }
+
+  return { effect: "ask", reason: "unclassified action needs human approval" }
+}
+
+export interface VerifyDetectionInput {
+  optionCommands?: string[] | null
+  agentsMdText?: string | null
+  packageScripts?: Record<string, string> | null
+  presentFiles?: string[]
+}
+
+/**
+ * Verification command precedence: plugin options > AGENTS.md > auto-detect.
+ * Returns at most four commands, test first.
+ */
+export function detectVerifyCommands(input: VerifyDetectionInput): string[] {
+  if (input.optionCommands && input.optionCommands.length > 0) {
+    return input.optionCommands.slice(0, 4)
+  }
+  const fromAgents: string[] = []
+  if (input.agentsMdText) {
+    const spans = input.agentsMdText.match(/`([^`]+)`/g) ?? []
+    for (const raw of spans) {
+      const cmd = raw.slice(1, -1).trim()
+      if (/\b(test|lint|check|typecheck|build)\b/.test(cmd) && cmd.length <= 120) fromAgents.push(cmd)
+    }
+    if (fromAgents.length > 0) return [...new Set(fromAgents)].slice(0, 4)
+  }
+
+  const out: string[] = []
+  const files = new Set(input.presentFiles ?? [])
+  const scripts = input.packageScripts ?? {}
+  if (files.has("package.json")) {
+    const runner = files.has("pnpm-lock.yaml")
+      ? "pnpm"
+      : files.has("bun.lockb") || files.has("bun.lock")
+        ? "bun"
+        : files.has("yarn.lock")
+          ? "yarn"
+          : "npm"
+    if (scripts.test) out.push(runner === "npm" ? "npm test" : `${runner} test`)
+    if (scripts.lint) out.push(runner === "npm" ? "npm run lint" : `${runner} lint`)
+    if (scripts.typecheck) out.push(runner === "npm" ? "npm run typecheck" : `${runner} typecheck`)
+    if (scripts.build) out.push(runner === "npm" ? "npm run build" : `${runner} build`)
+  }
+  if (files.has("go.mod")) out.push("go test ./...")
+  if (files.has("Cargo.toml")) out.push("cargo test")
+  if (files.has("pyproject.toml") || files.has("pytest.ini") || files.has("setup.cfg")) out.push("pytest")
+  if (files.has("Makefile") && out.length === 0) out.push("make test")
+
+  return [...new Set(out)].slice(0, 4)
+}
+
+/** Extract candidate objects a planner/worker model returned as JSON. */
+export function parseCandidates(text: string): Candidate[] {
+  const match = text.match(/```json\s*([\s\S]*?)```/) ?? text.match(/(\[\s*\{[\s\S]*\}\s*\])/)
+  if (!match) return []
+  let raw: unknown
+  try {
+    raw = JSON.parse(match[1])
+  } catch {
+    return []
+  }
+  if (!Array.isArray(raw)) return []
+  const out: Candidate[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue
+    const o = item as Record<string, unknown>
+    const title = typeof o.title === "string" ? o.title : ""
+    if (!title) continue
+    const num = (v: unknown, dflt: number) => (typeof v === "number" && Number.isFinite(v) ? v : dflt)
+    const domainRaw = typeof o.domain === "string" ? o.domain : "general"
+    const domain: DirectiveDomain =
+      domainRaw === "speed" || domainRaw === "quality" || domainRaw === "organization" ? domainRaw : "general"
+    out.push({
+      id: uid("cand"),
+      title,
+      domain,
+      approach: typeof o.approach === "string" && o.approach ? o.approach : title,
+      directiveIds: Array.isArray(o.directiveIds) ? o.directiveIds.filter((x): x is string => typeof x === "string") : [],
+      impact: clampScore(num(o.impact, 3)),
+      effort: clampScore(num(o.effort, 3)),
+      risk: clampScore(num(o.risk, 3)),
+      status: "queued",
+      metric: parseMetric(o.metric),
+      startSHA: null,
+      note: typeof o.note === "string" ? o.note : "",
+    })
+  }
+  return out
+}
+
+/**
+ * Extract the last assistant text from a session message list. The exact
+ * message shape is server-version dependent, so this walks defensively:
+ * prefer messages whose role is "assistant", collect `text`/`content`
+ * string fields recursively.
+ */
+export function extractTextByRole(messages: unknown[], role: string, fromIndex = 0): string {
+  const collect = (node: unknown, out: string[]): void => {
+    if (typeof node === "string") return
+    if (Array.isArray(node)) {
+      for (const item of node) collect(item, out)
+      return
+    }
+    if (node && typeof node === "object") {
+      const obj = node as Record<string, unknown>
+      const type = typeof obj.type === "string" ? obj.type : ""
+      if (type === "text" && typeof obj.text === "string") out.push(obj.text)
+      for (const [key, value] of Object.entries(obj)) {
+        if (key === "content" && typeof value === "string") {
+          out.push(value)
+          continue
+        }
+        if (key === "text" && typeof value === "string") {
+          // Typed text parts were already pushed above; payload-style
+          // messages carry their text only here.
+          if (type !== "text") out.push(value)
+          continue
+        }
+        collect(value, out)
+      }
+    }
+  }
+  const roleOf = (m: unknown): string => {
+    if (!m || typeof m !== "object") return ""
+    const o = m as Record<string, unknown>
+    if (typeof o.role === "string") return o.role
+    // Real SessionMessageInfo shape: discriminated by `type`
+    // ("user" | "assistant" | "system" | ...), text under payload/content.
+    if (
+      typeof o.type === "string" &&
+      ["user", "assistant", "system", "synthetic", "compaction"].includes(o.type)
+    ) {
+      return o.type
+    }
+    const info = o.info as Record<string, unknown> | undefined
+    if (info && typeof info.role === "string") return info.role
+    return ""
+  }
+  for (let i = messages.length - 1; i >= Math.max(0, fromIndex); i -= 1) {
+    if (roleOf(messages[i]) !== role) continue
+    const out: string[] = []
+    collect(messages[i], out)
+    const joined = out.join("\n").trim()
+    if (joined) return joined
+  }
+  if (role !== "assistant") return ""
+  const out: string[] = []
+  collect(messages.slice(Math.max(0, fromIndex)), out)
+  return out.join("\n").trim()
+}
+
+export function extractAssistantText(messages: unknown[]): string {
+  return extractTextByRole(messages, "assistant")
+}
+
+const APPROVE_WORDS = ["onay", "onayla", "onaylıyorum", "approve", "evet", "devam", "başlat", "baslat", "yes", "ok"]
+const REJECT_WORDS = ["iptal", "reddet", "reddediyorum", "cancel", "hayır", "hayir", "dur "]
+
+/** Parse a short human approval/rejection reply (polling fallback path). */
+export function parseApprovalAnswer(text: string): "approve" | "reject" | null {
+  const t = ` ${text.toLowerCase().trim()} `
+  if (REJECT_WORDS.some((w) => t.includes(w))) return "reject"
+  if (APPROVE_WORDS.some((w) => t.includes(` ${w}`) || t.includes(` ${w} `))) return "approve"
+  return null
+}
+
+function clampScore(n: number): number {
+  return Math.min(5, Math.max(1, Math.round(n)))
+}
+
+function parseMetric(v: unknown): CandidateMetric | null {
+  if (!v || typeof v !== "object") return null
+  const o = v as Record<string, unknown>
+  if (typeof o.name !== "string" || !o.name) return null
+  return {
+    name: o.name,
+    direction: o.direction === "higher" ? "higher" : "lower",
+    before: typeof o.before === "number" ? o.before : null,
+    after: typeof o.after === "number" ? o.after : null,
+    command: typeof o.command === "string" && o.command ? o.command : null,
+  }
+}
