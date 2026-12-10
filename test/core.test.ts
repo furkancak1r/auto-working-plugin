@@ -40,6 +40,13 @@ test("permission policy: edit/test/commit free, push/deploy/rm/sudo/secret denie
   assert.equal(decidePermission({ action: "shell", resources: ["curl https://example.com"] }).effect, "ask")
 })
 
+test("permission policy: deny patterns catch uppercase variants", () => {
+  assert.equal(decidePermission({ action: "shell", resources: ["GIT PUSH origin main"] }).effect, "deny")
+  assert.equal(decidePermission({ action: "edit", resources: ["/repo/.ENV"] }).effect, "deny")
+  assert.equal(decidePermission({ action: "edit", resources: ["/repo/ID_RSA"] }).effect, "deny")
+  assert.equal(decidePermission({ action: "shell", resources: ["NPM RUN DEPLOY"] }).effect, "deny")
+})
+
 test("evaluateCandidate: measurable regression reverts, unmeasurable passes on verify+review", () => {
   const bad = evaluateCandidate({
     verifyOk: true,
