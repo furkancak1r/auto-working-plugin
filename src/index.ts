@@ -70,6 +70,7 @@ export default Plugin.define({
     let loopPromise: Promise<void> | null = null
     let approvalSessionID: string | null = null
     let currentChildID: string | null = null
+    const childSessionIDs = new Set<string>()
     let pendingForm: { api: FormApiLike; sessionID: string; formID: string } | null = null
     let recentErrors: string[] = []
     let emitChanged: (() => Promise<void>) | null = null
@@ -298,6 +299,7 @@ export default Plugin.define({
       const childID = String((child as { id?: unknown }).id ?? "")
       if (!childID) return ""
       currentChildID = childID
+      childSessionIDs.add(childID)
       try {
         await ctx.session.prompt({ sessionID: childID as never, text: promptText })
         await ctx.session.wait({ sessionID: childID as never })
@@ -315,6 +317,7 @@ export default Plugin.define({
         return text
       } finally {
         currentChildID = null
+        childSessionIDs.delete(childID)
         try {
           await ctx.session.remove({ sessionID: childID as never })
         } catch {
@@ -841,9 +844,13 @@ export default Plugin.define({
     })
 
     await ctx.permission.hook("evaluate", (event) => {
-      if (
-        !["planning", "awaiting_approval", "running", "blocked"].includes(state.status)
-      ) {
+      // Policy governs plugin-spawned worker/reviewer sessions only. The
+      // user's own sessions keep their normal permission rules untouched.
+      const isWorker =
+        event.agent === "auto-worker" ||
+        event.agent === "auto-reviewer" ||
+        childSessionIDs.has(String(event.sessionID))
+      if (!isWorker) {
         return
       }
       const action = event.action.toLowerCase()
