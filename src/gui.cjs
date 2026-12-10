@@ -1,12 +1,12 @@
-// GUI part of auto-working for OpenCode Desktop: a side panel (mission status,
-// directives, metrics trend, queue, learning), session-panel menu entry,
-// /autopanel palette/slash command, and a bottom status strip. Approve/reject/
-// stop/resume buttons act through the owner's session (plain "onay" chat
-// message or the /auto command), so Desktop needs no form rendering.
-// Prebuilt CommonJS by design (like dsh-composer-plus): the host evaluates
-// this one file in every window (setup) and in the main process (main), and
-// `@opencode/plugin/gui` is provided by the host at runtime. Render returns
-// plain DOM elements. RPC below is a structural copy of src/rpc.ts.
+// GUI part of auto-working for OpenCode Desktop. No side panel by design:
+// mission status lives in the chat itself (an instructions-entry card like
+// /goal, updated every turn) and as a progress pill above the composer
+// (ComposerPill, beside the app's background-work pills) with action rows
+// (Onayla / Reddet / Durdur / Devam et). /autopanel writes the current status
+// into the chat as a synthetic message. Prebuilt CommonJS by design: the
+// host evaluates this one file in every window (setup) and in the main
+// process (main), and `@opencode/plugin/gui` is provided at runtime. The RPC
+// literal below is a structural copy of src/rpc.ts.
 'use strict';
 
 const AUTOWORKING_RPC = {
@@ -28,27 +28,6 @@ const AUTOWORKING_RPC = {
     },
   },
 };
-
-function el(tag, text) {
-  const node = document.createElement(tag);
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
-function btn(label) {
-  const node = el('button', label);
-  node.setAttribute?.('type', 'button');
-  node.style.padding = '4px 10px';
-  node.style.margin = '2px 4px 2px 0';
-  node.style.borderRadius = '6px';
-  node.style.border = '1px solid rgba(127,127,127,0.45)';
-  node.style.background = 'transparent';
-  node.style.color = 'inherit';
-  node.style.cursor = 'pointer';
-  node.style.whiteSpace = 'nowrap';
-  node.style.lineHeight = '1.4';
-  return node;
-}
 
 function formatSnapshot(s) {
   const lines = [];
@@ -95,151 +74,20 @@ function formatSnapshot(s) {
   return lines.join('\n');
 }
 
-function renderPanel(ctx, props) {
-  const rpc = () => ctx.client.rpc(AUTOWORKING_RPC);
-  const root = el('div');
-  root.style.padding = '12px';
-  root.style.height = '100%';
-  root.style.overflowY = 'auto';
-  root.style.boxSizing = 'border-box';
-
-  const heading = el('div', 'auto-working');
-  heading.style.fontWeight = '600';
-  heading.style.fontSize = '15px';
-  heading.style.marginBottom = '8px';
-  root.appendChild(heading);
-
-  const errorLine = el('div', '');
-  errorLine.style.color = 'red';
-  errorLine.setAttribute?.('role', 'alert');
-  root.appendChild(errorLine);
-
-  const actions = el('div');
-  actions.style.display = 'flex';
-  actions.style.flexWrap = 'wrap';
-  actions.style.marginBottom = '8px';
-  root.appendChild(actions);
-
-  const approveBtn = btn('Onayla');
-  const rejectBtn = btn('Reddet');
-  const stopBtn = btn('Durdur');
-  const resumeBtn = btn('Devam et');
-  for (const b of [approveBtn, rejectBtn, stopBtn, resumeBtn]) actions.appendChild(b);
-
-  const pre = el('pre', 'yükleniyor…');
-  pre.style.whiteSpace = 'pre-wrap';
-  pre.style.fontSize = '12px';
-  pre.style.lineHeight = '1.5';
-  pre.style.margin = '0';
-  root.appendChild(pre);
-
-  let snapshot = null;
-  const showError = (error) => {
-    errorLine.textContent = error ? `Kullanılamıyor: ${error?.message ?? error}` : '';
-  };
-  const targetSessionID = () =>
-    snapshot?.approvalSessionID ?? props?.session?.id ?? ctx.sessions?.current?.()?.id ?? null;
-  const sendPrompt = async (text) => {
-    const sessionID = targetSessionID();
-    if (!sessionID) throw new Error('önce bir oturum açın');
-    await ctx.client.session.prompt({ sessionID, text });
-  };
-  const sendCommand = async (text) => {
-    const sessionID = targetSessionID();
-    if (!sessionID) throw new Error('önce bir oturum açın');
-    await ctx.client.session.command({ sessionID, name: 'auto', text });
-  };
-  const act = async (run) => {
-    try {
-      showError(null);
-      await run();
-      await refresh();
-    } catch (error) {
-      showError(error);
-    }
-  };
-  approveBtn.onclick = () => void act(() => sendPrompt('onay'));
-  rejectBtn.onclick = () => void act(() => sendPrompt('iptal'));
-  stopBtn.onclick = () => void act(() => sendCommand('stop'));
-  resumeBtn.onclick = () => void act(() => sendCommand('resume'));
-
-  let wasConnected = false;
-  async function refresh() {
-    // First call happens before the host mounts the element.
-    if (root.isConnected) wasConnected = true;
-    else if (wasConnected) {
-      clearInterval(timer);
-      return;
-    }
-    try {
-      // RPC is location-scoped: without an explicit directory the server
-      // answers for its default location (idle), not this session's project.
-      const directory = props?.session?.directory;
-      const result = await rpc().getSnapshot({}, directory ? { location: { directory } } : undefined);
-      snapshot = JSON.parse(result.snapshotJson);
-      showError(null);
-      pre.textContent = formatSnapshot(snapshot);
-      const status = snapshot.status;
-      approveBtn.style.display = status === 'awaiting_approval' ? '' : 'none';
-      rejectBtn.style.display = status === 'awaiting_approval' ? '' : 'none';
-      stopBtn.style.display = ['planning', 'awaiting_approval', 'running', 'blocked'].includes(status) ? '' : 'none';
-      resumeBtn.style.display = ['blocked', 'stopped', 'awaiting_directive'].includes(status) ? '' : 'none';
-    } catch (error) {
-      showError(error);
-    }
-  }
-
-  const timer = setInterval(() => void refresh(), 4000);
-  try {
-    rpc().events?.on?.('changed', () => void refresh());
-  } catch {
-    // polling above still keeps the panel fresh
-  }
-  void refresh();
-  return root;
-}
-
-function renderFooter(ctx) {
-  const root = el('div', '');
-  root.style.padding = '2px 10px';
-  root.style.fontSize = '12px';
-  root.style.opacity = '0.85';
-  root.style.display = 'none';
-  let wasConnected = false;
-  const load = async () => {
-    if (root.isConnected) wasConnected = true;
-    else if (wasConnected) {
-      clearInterval(timer);
-      return;
-    }
-    try {
-      const directory = ctx.sessions?.current?.()?.directory;
-      const result = await ctx.client
-        .rpc(AUTOWORKING_RPC)
-        .getSnapshot({}, directory ? { location: { directory } } : undefined);
-      const s = JSON.parse(result.snapshotJson);
-      if (s.status !== 'idle') {
-        root.textContent = `auto: ${s.status} · tur ${s.iteration}`;
-        root.style.display = '';
-      } else {
-        root.style.display = 'none';
-      }
-    } catch {
-      root.style.display = 'none';
-    }
-  };
-  const timer = setInterval(() => void load(), 6000);
-  void load();
-  return root;
+async function fetchSnapshot(ctx, directory) {
+  const result = await ctx.client
+    .rpc(AUTOWORKING_RPC)
+    .getSnapshot({}, directory ? { location: { directory } } : undefined);
+  return JSON.parse(result.snapshotJson);
 }
 
 exports.default = {
   i18n: {
-    en: { 'panel.title': 'auto-working', 'command.panel': 'Open auto-working panel' },
-    tr: { 'panel.title': 'auto-working', 'command.panel': 'auto-working panelini aç' },
+    en: { 'command.panel': 'Show auto-working status in chat' },
+    tr: { 'command.panel': 'auto-working durumunu sohbete yaz' },
   },
 
-  // Window setup: runs in every desktop window. Everything is guarded so a
+  // Window setup: runs in every desktop window. Guarded throughout so a
   // host without the GUI contribution APIs simply contributes nothing.
   setup(ctx) {
     if (typeof ctx?.add !== 'function') return;
@@ -249,66 +97,116 @@ exports.default = {
     } catch {
       return;
     }
-    const title = () => {
-      try {
-        return ctx.t?.('panel.title') ?? 'auto-working';
-      } catch {
-        return 'auto-working';
-      }
-    };
-    const openPanel = () => {
+
+    const postStatusToChat = async () => {
       const session = ctx.sessions?.current?.();
-      if (session) ctx.layout?.open?.(`${ctx.id}:main`, session);
+      if (!session) return;
+      try {
+        const snap = await fetchSnapshot(ctx, session.directory);
+        const text = snap ? formatSnapshot(snap) : 'auto-working durumu alınamadı';
+        await ctx.client.session.synthetic({ sessionID: session.id, text: `[auto-working]\n${text}` });
+      } catch {
+        // best effort; the instructions-entry card still shows the state
+      }
     };
+
+    // Composer pill state, polled per current session directory. A Solid
+    // signal (host-provided in windows) makes show() re-run on updates;
+    // without it the pill still appears on mount/refresh.
+    let pillGet = null;
+    let pillSet = null;
     try {
-      if (gui?.Panel) {
-        const mainTab = { id: 'main', get title() { return title(); }, closable: 'compact', fallback: true };
-        ctx.add(gui.Panel, {
-          id: 'main',
-          region: 'side',
-          list: (input) => (input?.open?.includes('main') ? [mainTab] : []),
-          render: (props) => renderPanel(ctx, props),
+      const solid = require('solid-js');
+      if (solid?.createSignal) {
+        const pair = solid.createSignal(null);
+        pillGet = pair[0];
+        pillSet = pair[1];
+      }
+    } catch {
+      pillGet = null;
+      pillSet = null;
+    }
+    let cached = null;
+    const pollPill = async () => {
+      const directory = ctx.sessions?.current?.()?.directory;
+      if (!directory) return;
+      try {
+        const snapshot = await fetchSnapshot(ctx, directory);
+        const value = { directory, snapshot };
+        cached = value;
+        pillSet?.(value);
+      } catch {
+        cached = null;
+        pillSet?.(null);
+      }
+    };
+    void pollPill();
+    const timer = setInterval(() => void pollPill(), 5000);
+
+    try {
+      if (gui?.ComposerPill) {
+        ctx.add(gui.ComposerPill, {
+          id: 'status',
+          show: (input) => {
+            const value = pillGet ? pillGet() : cached;
+            const s = value?.directory === input?.session?.directory ? value.snapshot : null;
+            if (!s || s.status === 'idle') return undefined;
+            const sessionID = s.approvalSessionID ?? input.session.id;
+            const promptCmd = (text) => () => {
+              try { void ctx.client.session.prompt({ sessionID, text }); } catch { /* best effort */ }
+            };
+            const commandCmd = (text) => () => {
+              try { void ctx.client.session.command({ sessionID, name: 'auto', text }); } catch { /* best effort */ }
+            };
+            const rows = [];
+            if (s.status === 'awaiting_approval') {
+              rows.push(
+                { id: 'approve', label: 'Onayla', icon: 'circle-check', run: promptCmd('onay') },
+                { id: 'reject', label: 'Reddet', icon: 'circle-x', run: promptCmd('iptal') },
+              );
+            }
+            if (['planning', 'running', 'blocked', 'awaiting_approval'].includes(s.status)) {
+              rows.push({ id: 'stop', label: 'Durdur', icon: 'circle-x', run: commandCmd('stop') });
+            }
+            if (['blocked', 'stopped', 'awaiting_directive'].includes(s.status)) {
+              rows.push({ id: 'resume', label: 'Devam et', icon: 'circle-check', run: commandCmd('resume') });
+            }
+            const label =
+              s.status === 'running' ? `auto · tur ${s.iteration}`
+              : s.status === 'awaiting_approval' ? 'auto · onay bekliyor'
+              : s.status === 'blocked' ? 'auto · bekliyor'
+              : s.status === 'planning' ? 'auto · planlanıyor'
+              : s.status === 'stopped' ? 'auto · durduruldu'
+              : 'auto · yön bekleniyor';
+            return {
+              icon: 'server',
+              label,
+              tone: s.status === 'blocked' ? 'danger' : s.status === 'awaiting_approval' ? 'warning' : undefined,
+              title: `auto-working ${s.status} · tur ${s.iteration}`,
+              rows: rows.length > 0 ? rows : undefined,
+              run: rows.length > 0 ? undefined : () => void postStatusToChat(),
+            };
+          },
         });
       }
-    } catch { /* panel is best-effort */ }
-    try {
-      if (gui?.MenuItem) {
-        ctx.add(gui.MenuItem, () => {
-          const session = ctx.sessions?.current?.();
-          return {
-            menu: 'session.panel',
-            id: 'open',
-            title: title(),
-            icon: 'folder',
-            opened: !!session && ctx.layout?.state?.(`${ctx.id}:main`, session) !== 'closed',
-            run: openPanel,
-          };
-        });
-      }
-    } catch { /* menu entry is best-effort */ }
+    } catch { /* pill is best-effort */ }
+
     try {
       if (gui?.Command) {
         ctx.add(gui.Command, () => ({
           id: 'panel',
-          title: title(),
-          description: 'Mission durumu, kuyruk ve ölçüm trendi',
+          title: 'auto-working',
+          description: 'Mission durumunu sohbete yaz',
           slash: { name: 'autopanel' },
-          run: () => openPanel(),
+          run: () => void postStatusToChat(),
         }));
       }
     } catch { /* command is best-effort */ }
-    try {
-      if (gui?.Slot) {
-        ctx.add(gui.Slot, {
-          at: 'window.bottom',
-          order: 10,
-          render: () => renderFooter(ctx),
-        });
-      }
-    } catch { /* footer slot is best-effort */ }
+
+    return () => clearInterval(timer);
   },
 
-  // Main-process setup: the panel talks to the server part directly via RPC.
+  // Main-process setup: the pill talks to the server part directly via RPC.
   main(ctx) {
     try {
       ctx.log?.write?.('info', 'auto-working GUI ready');

@@ -16,18 +16,17 @@ test("gui.cjs loads in plain Node and exports setup/main + RPC contract", () => 
   assert.deepEqual(Object.keys(gui.AUTOWORKING_RPC.methods), ["getSnapshot"])
 })
 
-test("gui.cjs registers panel, menu item, slash command and footer slot", () => {
+test("gui is chat-first: composer pill + slash command, no side panel", () => {
   const source = readFileSync(new URL("../src/gui.cjs", import.meta.url), "utf8")
-  assert.match(source, /gui\.Panel/)
-  assert.match(source, /session\.panel/)
+  assert.match(source, /ComposerPill/)
   assert.match(source, /name: 'autopanel'/)
-  assert.match(source, /window\.bottom/)
-  assert.match(source, /sendPrompt\('onay'\)/)
-  // First refresh runs before host mount; only stop polling after having
-  // been connected once (otherwise the panel sticks on "yükleniyor…").
-  assert.match(source, /wasConnected/)
-  // Panel must query its own session's location, not the server default.
+  assert.match(source, /promptCmd\('onay'\)/)
+  // Location-scoped snapshot: panel/pill must query their own session's project.
   assert.match(source, /location: \{ directory \}/)
+  // No side panel, menu launcher or bottom strip any more.
+  assert.doesNotMatch(source, /ctx\.add\(gui\.Panel/)
+  assert.doesNotMatch(source, /menu: 'session\.panel'/)
+  assert.doesNotMatch(source, /window\.bottom/)
 })
 
 test("gui setup is a no-op without ctx.add (host without GUI APIs)", () => {
