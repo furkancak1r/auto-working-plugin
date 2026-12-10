@@ -100,6 +100,43 @@ export interface MissionState {
 
 export type MissionSnapshot = MissionState
 
+/**
+ * One-glance status card rendered into the approval session as an
+ * instructions entry (the same channel /goal uses), so the state is visible
+ * in normal chat without opening a panel.
+ */
+export function renderStatusCard(state: MissionState): string {
+  const lines: string[] = []
+  lines.push(`auto-working · ${state.status.toUpperCase()} · tur ${state.iteration}`)
+  if (state.directives.length > 0) {
+    const dirs = state.directives.map((d) => {
+      if (!d.target) return `${d.text} [${d.status}]`
+      const current = latestMetric(state, d.target.metric)
+      return `${d.text} [${d.status}] (${d.target.metric}: ${current ?? "?"} / hedef ${d.target.comparator} ${d.target.value})`
+    })
+    lines.push(`Direktifler: ${dirs.join(" · ")}`)
+  }
+  const current = state.candidates.find((c) => c.id === state.currentCandidateID)
+  lines.push(`Aktif aday: ${current ? current.title : "-"}`)
+  const queued = state.candidates.filter((c) => c.status === "queued").length
+  const last = [...state.candidates].reverse().find((c) => c.status === "done" || c.status === "reverted")
+  lines.push(`Kuyruk: ${queued} aday${last ? ` · Son: ${last.title} (${last.status})` : ""}`)
+  const metricNames = [...new Set(state.metrics.map((m) => m.name))]
+  if (metricNames.length > 0) {
+    lines.push(`Ölçüm: ${metricNames.map((n) => `${n}=${latestMetric(state, n)}`).join(" · ")}`)
+  }
+  if (state.status === "awaiting_approval") {
+    lines.push(`Onay bekleniyor: sohbete 'onay' yaz veya paneldeki Onayla'yı kullan.`)
+  } else if (state.status === "blocked" && state.blockedReason) {
+    lines.push(`Bekliyor: ${state.blockedReason}`)
+  } else if (state.status === "stopped") {
+    lines.push(`Durduruldu: /auto resume ile devam edebilirsin.`)
+  } else if (state.status === "awaiting_directive") {
+    lines.push(`Yeni yön bekleniyor: /auto add <yön> ile devam edebilirsin.`)
+  }
+  return lines.join("\n")
+}
+
 let counter = 0
 function uid(prefix: string): string {
   counter += 1

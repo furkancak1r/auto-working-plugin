@@ -15,6 +15,7 @@ import {
   parseDirectives,
   rankQueue,
   recordMetric,
+  renderStatusCard,
   retryDelayMs,
   DEFAULT_CHILD_ATTEMPTS,
   refreshDirectiveProgress,
@@ -79,6 +80,7 @@ export default Plugin.define({
     let stopRequested = false
     let loopPromise: Promise<void> | null = null
     let approvalSessionID: string | null = null
+    let lastStatusCard: string | null = null
     let currentChildID: string | null = null
     const childSessionIDs = new Set<string>()
     let pendingForm: { api: FormApiLike; sessionID: string; formID: string } | null = null
@@ -118,6 +120,24 @@ export default Plugin.define({
           await writeFile(join(directory, "AUTO_MISSION.md"), renderMissionMarkdown(state), "utf8")
         } catch {
           // best effort
+        }
+      }
+      // Keep a goal-like status card in the approval session's instructions
+      // so the state is visible in normal chat, not only in panels.
+      const cardTarget = approvalSessionID ?? state.approvalSessionID
+      if (cardTarget && state.directives.length > 0) {
+        const card = renderStatusCard(state)
+        if (card !== lastStatusCard) {
+          lastStatusCard = card
+          try {
+            await ctx.session.instructions.entry.put({
+              sessionID: cardTarget as never,
+              key: "auto-working",
+              value: card,
+            })
+          } catch {
+            // best effort; panels and AUTO_MISSION.md still show the state
+          }
         }
       }
       try {

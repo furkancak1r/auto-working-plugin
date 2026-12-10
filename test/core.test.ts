@@ -16,6 +16,7 @@ import {
   extractAssistantText,
   extractTextByRole,
   parseApprovalAnswer,
+  renderStatusCard,
   retryDelayMs,
   DEFAULT_CHILD_ATTEMPTS,
   type MissionState,
@@ -157,6 +158,24 @@ test("verify commands precedence: options > AGENTS.md > auto-detect", () => {
   })
   assert.equal(globbed[0], "npm test")
   assert.ok(!globbed.some((c) => c.includes("*")))
+})
+
+test("renderStatusCard shows directive progress, active candidate and queue at a glance", () => {
+  const state = createMission("5 kat hızlansın")
+  state.status = "running"
+  state.iteration = 3
+  state.candidates = [
+    cand({ id: "a", title: "done iş", status: "done" }),
+    cand({ id: "b", title: "aktif iş", status: "running" }),
+    cand({ id: "c", title: "kuyruk işi", status: "queued" }),
+  ]
+  state.currentCandidateID = "b"
+  recordMetric(state, "speedup", 2.5)
+  const card = renderStatusCard(state)
+  assert.match(card, /RUNNING · tur 3/)
+  assert.match(card, /Aktif aday: aktif iş/)
+  assert.match(card, /Kuyruk: 1 aday · Son: done iş \(done\)/)
+  assert.match(card, /speedup=2\.5/)
 })
 
 test("retryDelayMs backs off exponentially and respects retry-after (capped)", () => {

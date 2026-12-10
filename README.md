@@ -40,6 +40,8 @@ Config değişikliği canlı reload edilir; restart gerekmez (`/reload` zorla ye
   reviewer child → geçerse checkpoint commit, kötüleşirse düzelt→geri al→sıradaki.
 - `/auto status` durum, `/auto stop` durdurma, `/auto resume` devam,
   `/auto add <yeni yön>` çalışırken direktif ekleme (steer).
+- Durum normal sohbette de görünür: `/goal`'daki gibi session'a kalıcı bir
+  `auto-working` durum kartı (instructions entry) bırakılır; her turda güncellenir.
 - `/autopanel` paneli (terminal TUI ve Desktop GUI): direktif ilerlemesi, ölçüm
   trendi (son değerler), kuyruk, son adaylar, öğrenme hafızası. Alt çubukta/şeritte
   durum özeti de görünür.
