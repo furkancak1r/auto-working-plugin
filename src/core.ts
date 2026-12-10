@@ -290,7 +290,7 @@ export function decidePermission(input: {
   action: string
   resources: readonly string[]
 }): { effect: PermissionEffect; reason: string } {
-  const text = input.resources.join(" ")
+  const text = input.resources.join(" ").toLowerCase()
   const action = input.action.toLowerCase()
 
   if (SECRET_RESOURCE.test(text)) return { effect: "deny", reason: "secret file access is denied" }
