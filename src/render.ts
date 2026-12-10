@@ -26,7 +26,9 @@ export function renderMissionMarkdown(state: MissionState): string {
   for (const c of state.candidates) {
     const metric = c.metric && c.metric.before !== null && c.metric.after !== null
       ? ` — ${c.metric.name}: ${c.metric.before} -> ${c.metric.after}`
-      : ""
+      : c.metric?.command
+        ? ` — ölçüm komutu: ${c.metric.command}`
+        : ""
     lines.push(`- \`${c.status}\` ${c.title} (${c.domain})${metric}`)
   }
   lines.push("")

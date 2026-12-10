@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process"
+import { readFile, rm } from "node:fs/promises"
+import { join } from "node:path"
 
 export interface ExecResult {
   ok: boolean
@@ -41,22 +43,58 @@ export async function workingTreeStatus(cwd: string): Promise<string> {
   return r.ok ? r.stdout : `git status failed: ${r.stderr.trim()}`
 }
 
+/** Untracked files (excluding plugin-owned state), relative paths. */
+export async function untrackedFiles(cwd: string): Promise<string[]> {
+  const r = await git(cwd, ["ls-files", "--others", "--exclude-standard"])
+  if (!r.ok) return []
+  return r.stdout
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith(".auto-working/") && !l.startsWith("AUTO_MISSION"))
+}
+
 export async function diffSince(cwd: string, sha: string | null): Promise<string> {
+  const parts: string[] = []
   if (sha) {
     const r = await git(cwd, ["diff", `${sha}..HEAD`, "--", "."])
     const unstaged = await git(cwd, ["diff", "HEAD", "--", "."])
-    return [r.stdout, unstaged.stdout].filter(Boolean).join("\n")
+    parts.push(r.stdout, unstaged.stdout)
+  } else {
+    const r = await git(cwd, ["diff", "HEAD", "--", "."])
+    parts.push(r.stdout)
   }
-  const r = await git(cwd, ["diff", "HEAD", "--", "."])
-  return r.stdout
+  // Reviewer must also see brand-new files, which git diff never shows.
+  const untracked = await untrackedFiles(cwd)
+  for (const file of untracked.slice(0, 20)) {
+    try {
+      const content = await readFile(join(cwd, file), "utf8")
+      parts.push(`\n--- untracked: ${file} ---\n${content.slice(0, 20_000)}`)
+    } catch {
+      parts.push(`\n--- untracked: ${file} (unreadable/binary) ---`)
+    }
+  }
+  return parts.filter(Boolean).join("\n")
 }
 
-export async function revertTo(cwd: string, sha: string): Promise<ExecResult> {
+/**
+ * Restore sha, removing only untracked files that did not exist at
+ * candidate start. A blanket `git clean -fd` could delete files the user
+ * created in another session while the candidate was running.
+ */
+export async function revertTo(
+  cwd: string,
+  sha: string,
+  preserveUntracked: string[] = [],
+): Promise<ExecResult> {
   const reset = await git(cwd, ["reset", "--hard", sha])
   if (!reset.ok) return reset
-  // Candidate may have created untracked files; the tree was clean at
-  // candidate start, so removing untracked files restores that state.
-  return git(cwd, ["clean", "-fd"])
+  const preserve = new Set(preserveUntracked)
+  const now = await untrackedFiles(cwd)
+  for (const file of now) {
+    if (preserve.has(file)) continue
+    await rm(join(cwd, file), { force: true }).catch(() => {})
+  }
+  return { ok: true, stdout: "", stderr: "", code: 0 }
 }
 
 export async function commitAll(cwd: string, message: string): Promise<ExecResult> {

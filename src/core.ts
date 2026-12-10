@@ -33,6 +33,31 @@ export interface Directive {
 
 export type CandidateStatus = "queued" | "running" | "done" | "failed" | "reverted"
 
+const METRIC_DENY =
+  /\b(rm|sudo|curl|wget|chmod|chown|dd|kill|pkill|killall|shutdown|reboot|halt|poweroff|mkfs|fdisk|mv|cp|install|tee)\b|\bgit\s+(push|reset|clean|checkout|switch)\b|deploy/i
+
+/**
+ * Metric commands come from model output and are executed server-side, so
+ * they get a conservative allowlist: one simple runner invocation, no
+ * shell chaining/redirection/substitution, no destructive verbs. The
+ * command is also shown verbatim in the approval summary.
+ */
+export function validateMetricCommand(cmd: string | null | undefined): { ok: boolean; reason: string } {
+  if (!cmd || !cmd.trim()) return { ok: false, reason: "empty command" }
+  const c = cmd.trim()
+  if (c.length > 200) return { ok: false, reason: "command too long" }
+  if (/[;&|><`$\n\r]/.test(c) || c.includes("$(")) {
+    return { ok: false, reason: "shell chaining, redirection or substitution is not allowed" }
+  }
+  if (METRIC_DENY.test(c)) return { ok: false, reason: "dangerous command rejected" }
+  const stripped = c.replace(/^(\/usr\/bin\/)?time\s+(-p\s+)?/, "")
+  const first = stripped.split(/\s+/)[0] ?? ""
+  const allowed =
+    /^(npm|pnpm|yarn|bun|node|go|cargo|pytest|python3?|make)$/.test(first) || first.startsWith("./")
+  if (!allowed) return { ok: false, reason: `runner not allowlisted: ${first || "(none)"}` }
+  return { ok: true, reason: "" }
+}
+
 export interface CandidateMetric {
   name: string
   /** "lower" is better (test duration), "higher" is better (throughput). */
@@ -58,6 +83,8 @@ export interface Candidate {
   metric: CandidateMetric | null
   /** SHA the working tree was clean at when this candidate started. */
   startSHA: string | null
+  /** Untracked files present at candidate start; revert must preserve them. */
+  untrackedAtStart: string[]
   note: string
 }
 
@@ -171,8 +198,18 @@ export function emptyMission(now = Date.now()): MissionState {
   }
 }
 
+/** Turkish-aware lowercase: İ→i, I→ı (JS default lowercasing breaks both). */
+export function trLower(s: string): string {
+  return s
+    .replace(/İ/g, "i")
+    .replace(/I/g, "ı")
+    .toLowerCase()
+    .replace(/i̇/g, "i")
+    .replace(/ı̇/g, "ı")
+}
+
 function domainOf(text: string): DirectiveDomain {
-  const t = text.toLowerCase()
+  const t = trLower(text)
   if (/hız|speed|perf|yavaş|slow|hizli|fast/.test(t)) return "speed"
   if (/düzen|organiz|klasör|dizin|yapılandır|restructure|refactor.*yapı/.test(t)) return "organization"
   if (/kalite|quality|test.*kapsam|coverage|lint|temiz kod|clean code/.test(t)) return "quality"
@@ -189,9 +226,11 @@ export function extractTarget(text: string): DirectiveTarget | null {
 }
 
 export function parseDirectives(text: string, now = Date.now()): Directive[] {
-  const parts = text
+  // Protect decimal commas ("2,5 kat") from the separator split.
+  const protectedText = text.replace(/(\d),(\d)/g, "$1\u0001$2")
+  const parts = protectedText
     .split(/[,;\n]+/)
-    .map((s) => s.trim())
+    .map((s) => s.trim().replace(/\u0001/g, ","))
     .filter(Boolean)
   const source = parts.length > 0 ? parts : [text.trim()].filter(Boolean)
   return source.map((part) => ({
@@ -355,7 +394,7 @@ export function retryDelayMs(attempt: number, retryAfterMs?: number | null): num
 /** Same-error loop guard: identical normalized errors back to back. */
 export function isStuck(errors: string[]): boolean {
   if (errors.length < 3) return false
-  const norm = (s: string) => s.toLowerCase().trim().replace(/\s+/g, " ").slice(0, 200)
+  const norm = (s: string) => trLower(s).trim().replace(/\s+/g, " ").slice(0, 200)
   const last = errors.slice(-3).map(norm)
   return last[0] === last[1] && last[1] === last[2]
 }
@@ -387,6 +426,8 @@ export function decidePermission(input: {
   action: string
   resources: readonly string[]
 }): { effect: PermissionEffect; reason: string } {
+  // ASCII lowercase on purpose: deny patterns are English keywords
+  // (GIT PUSH, ID_RSA) where trLower's I→ı mapping would break matching.
   const text = input.resources.join(" ").toLowerCase()
   const action = input.action.toLowerCase()
 
@@ -504,6 +545,7 @@ export function parseCandidates(text: string): Candidate[] {
       risk: clampScore(num(o.risk, 3)),
       status: "queued",
       fixAttempts: 0,
+      untrackedAtStart: [],
       metric: parseMetric(o.metric),
       startSHA: null,
       note: typeof o.note === "string" ? o.note : "",
@@ -586,7 +628,7 @@ const REJECT_WORDS = ["iptal", "reddet", "reddediyorum", "cancel", "hayır", "ha
 
 /** Parse a short human approval/rejection reply (polling fallback path). */
 export function parseApprovalAnswer(text: string): "approve" | "reject" | null {
-  const t = ` ${text.toLowerCase().trim()} `
+  const t = ` ${trLower(text).trim()} `
   if (REJECT_WORDS.some((w) => t.includes(w))) return "reject"
   if (APPROVE_WORDS.some((w) => t.includes(` ${w}`) || t.includes(` ${w} `))) return "approve"
   return null

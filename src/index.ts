@@ -18,6 +18,8 @@ import {
   recordMetric,
   renderStatusCard,
   retryDelayMs,
+  trLower,
+  validateMetricCommand,
   DEFAULT_CHILD_ATTEMPTS,
   refreshDirectiveProgress,
   type Candidate,
@@ -32,6 +34,7 @@ import {
   lastNumber,
   revertTo,
   runShell,
+  untrackedFiles,
   workingTreeStatus,
 } from "./exec.ts"
 import { renderMissionMarkdown } from "./render.ts"
@@ -136,16 +139,25 @@ export default Plugin.define({
     async function persist(): Promise<void> {
       state.updatedAt = Date.now()
       state.approvalSessionID = sessionID
-      try {
-        await ctx.storage.set(storageKey, state as never)
-      } catch {
-        // File backup below is the fallback if storage is unavailable.
-      }
-      try {
-        await mkdir(backupDir, { recursive: true })
-        await writeFile(backupFile, JSON.stringify(state, null, 2), "utf8")
-      } catch {
-        // best effort
+      // A pristine idle runner (created by a snapshot peek) must not write
+      // state files into the project just by being queried.
+      const pristine =
+        state.status === "idle" &&
+        state.directives.length === 0 &&
+        state.candidates.length === 0 &&
+        state.iteration === 0
+      if (!pristine) {
+        try {
+          await ctx.storage.set(storageKey, state as never)
+        } catch {
+          // File backup below is the fallback if storage is unavailable.
+        }
+        try {
+          await mkdir(backupDir, { recursive: true })
+          await writeFile(backupFile, JSON.stringify(state, null, 2), "utf8")
+        } catch {
+          // best effort
+        }
       }
       if (state.directives.length > 0) {
         try {
@@ -294,13 +306,14 @@ export default Plugin.define({
     async function notify(text: string): Promise<void> {
       if (!approvalSessionID) return
       // Reload can briefly run two instances; suppress identical repeats
-      // within 30s using shared storage as the dedupe ledger.
-      const dedupeKey = `notify:${notifyDedupeKey(approvalSessionID, text)}`
+      // within 30s. One ledger key per session (no unbounded key growth).
+      const dedupeKey = `notify:${approvalSessionID}`
+      const hash = notifyDedupeKey(approvalSessionID, text)
       try {
-        const prev = await ctx.storage.get(dedupeKey)
+        const prev = (await ctx.storage.get(dedupeKey)) as { h?: unknown; t?: unknown } | undefined
         const now = Date.now()
-        if (typeof prev === "number" && now - prev < 30_000) return
-        await ctx.storage.set(dedupeKey, now as never)
+        if (prev && prev.h === hash && typeof prev.t === "number" && now - prev.t < 30_000) return
+        await ctx.storage.set(dedupeKey, { h: hash, t: now } as never)
       } catch {
         // storage unavailable: notify anyway
       }
@@ -595,6 +608,11 @@ export default Plugin.define({
 
     async function measure(command: string | null): Promise<number | null> {
       if (!command) return null
+      const validation = validateMetricCommand(command)
+      if (!validation.ok) {
+        state.lastError = `metric komutu reddedildi (${validation.reason}): ${command}`
+        return null
+      }
       const r = await runShell(command, directory, 180_000)
       return r.ok ? lastNumber(r.stdout) : null
     }
@@ -698,7 +716,7 @@ export default Plugin.define({
         if (!r.ok) {
           candidate.status = "failed"
           candidate.note = `commit failed: ${(r.stderr || r.stdout).trim().slice(0, 300)}`
-          await revertTo(directory, candidate.startSHA)
+          await revertTo(directory, candidate.startSHA, candidate.untrackedAtStart ?? [])
           state.learning.push({
             candidateID: candidate.id,
             approach: candidate.approach,
@@ -714,7 +732,7 @@ export default Plugin.define({
     }
 
     async function revertCandidate(candidate: Candidate, reason: string): Promise<void> {
-      if (candidate.startSHA) await revertTo(directory, candidate.startSHA)
+      if (candidate.startSHA) await revertTo(directory, candidate.startSHA, candidate.untrackedAtStart ?? [])
       candidate.status = "reverted"
       candidate.note = reason
       state.learning.push({
@@ -790,6 +808,7 @@ export default Plugin.define({
           return false
         }
         candidate.startSHA = await headSHA(directory)
+        candidate.untrackedAtStart = await untrackedFiles(directory).catch(() => [])
       }
 
       if (!resumedCandidate) {
@@ -929,7 +948,12 @@ export default Plugin.define({
             ...state.directives.map((d) => `- ${d.text}${d.target ? ` (hedef: ${d.target.metric} ${d.target.comparator} ${d.target.value})` : ""}`),
             "",
             `Adaylar (${state.candidates.length}):`,
-            ...state.candidates.slice(0, 8).map((c) => `- ${c.title} [${c.domain}]`),
+            ...state.candidates
+              .slice(0, 8)
+              .map(
+                (c) =>
+                  `- ${c.title} [${c.domain}]${c.metric?.command ? ` (ölçüm komutu: ${c.metric.command})` : ""}`,
+              ),
             "",
             `Doğrulama komutları: ${state.verifyCommands.join(" ; ") || "(yok)"}`,
             "Başlamak için 'onay' yaz, vazgeçmek için 'iptal' yaz.",
@@ -989,7 +1013,7 @@ export default Plugin.define({
       approvalSessionID = sessionID
       state.approvalSessionID = sessionID
       const text = (rawText ?? "").trim()
-      const lower = text.toLowerCase()
+      const lower = trLower(text)
       const sub = (word: string) => lower === word || lower.startsWith(`${word} `) || lower.startsWith(`${word}\n`)
       const rest = (word: string) => text.slice(word.length).trim()
 
