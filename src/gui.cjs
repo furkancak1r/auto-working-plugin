@@ -141,7 +141,7 @@ exports.default = {
       }
     };
     void pollPill();
-    const timer = setInterval(() => void pollPill(), 5000);
+    const timer = setInterval(() => void pollPill(), 2500);
 
     try {
       if (gui?.ComposerPill) {
@@ -152,13 +152,21 @@ exports.default = {
             const s = value?.directory === input?.session?.directory ? value.snapshot : null;
             if (!s || s.status === 'idle') return undefined;
             const sessionID = s.approvalSessionID ?? input.session.id;
-            const promptCmd = (text) => () => {
-              try { void ctx.client.session.prompt({ sessionID, text }); } catch { /* best effort */ }
+            // Refresh immediately after an action so the pill reflects the
+            // new state (running, or blocked again with its reason) instead
+            // of staying stale until the next poll.
+            const promptCmd = (text) => async () => {
+              try { await ctx.client.session.prompt({ sessionID, text }); } catch { /* best effort */ }
+              await pollPill();
             };
-            const commandCmd = (text) => () => {
-              try { void ctx.client.session.command({ sessionID, name: 'auto', text }); } catch { /* best effort */ }
+            const commandCmd = (text) => async () => {
+              try { await ctx.client.session.command({ sessionID, name: 'auto', text }); } catch { /* best effort */ }
+              await pollPill();
             };
             const rows = [];
+            if (s.status === 'blocked' && s.blockedReason) {
+              rows.push({ id: 'reason', label: `Tıkandı: ${String(s.blockedReason).slice(0, 90)}`, icon: 'circle-x' });
+            }
             if (s.status === 'awaiting_approval') {
               rows.push(
                 { id: 'approve', label: 'Onayla', icon: 'circle-check', run: promptCmd('onay') },
@@ -172,9 +180,9 @@ exports.default = {
               rows.push({ id: 'resume', label: 'Devam et', icon: 'circle-check', run: commandCmd('resume') });
             }
             const label =
-              s.status === 'running' ? `auto · tur ${s.iteration}`
+              s.status === 'running' ? `auto · çalışıyor · tur ${s.iteration}`
               : s.status === 'awaiting_approval' ? 'auto · onay bekliyor'
-              : s.status === 'blocked' ? 'auto · bekliyor'
+              : s.status === 'blocked' ? 'auto · tıkandı'
               : s.status === 'planning' ? 'auto · planlanıyor'
               : s.status === 'stopped' ? 'auto · durduruldu'
               : 'auto · yön bekleniyor';
@@ -182,7 +190,10 @@ exports.default = {
               icon: 'server',
               label,
               tone: s.status === 'blocked' ? 'danger' : s.status === 'awaiting_approval' ? 'warning' : undefined,
-              title: `auto-working ${s.status} · tur ${s.iteration}`,
+              title:
+                s.status === 'blocked' && s.blockedReason
+                  ? `auto-working · TIKANDI · tur ${s.iteration} — ${String(s.blockedReason).slice(0, 120)}`
+                  : `auto-working ${s.status} · tur ${s.iteration}`,
               rows: rows.length > 0 ? rows : undefined,
               run: rows.length > 0 ? undefined : () => void postStatusToChat(),
             };

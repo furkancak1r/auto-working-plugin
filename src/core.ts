@@ -128,7 +128,7 @@ export function renderStatusCard(state: MissionState): string {
   if (state.status === "awaiting_approval") {
     lines.push(`Onay bekleniyor: sohbete 'onay' yaz veya paneldeki Onayla'yı kullan.`)
   } else if (state.status === "blocked" && state.blockedReason) {
-    lines.push(`Bekliyor: ${state.blockedReason}`)
+    lines.push(`Tıkandı: ${state.blockedReason}`)
   } else if (state.status === "stopped") {
     lines.push(`Durduruldu: /auto resume ile devam edebilirsin.`)
   } else if (state.status === "awaiting_directive") {

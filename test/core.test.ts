@@ -178,6 +178,15 @@ test("renderStatusCard shows directive progress, active candidate and queue at a
   assert.match(card, /speedup=2\.5/)
 })
 
+test("renderStatusCard distinguishes blocked (tıkandı) from waiting states", () => {
+  const state = createMission("kaliteyi artır")
+  state.status = "blocked"
+  state.blockedReason = "Çalışma ağacı kirli; aday temiz ağaç gerektirir."
+  const card = renderStatusCard(state)
+  assert.match(card, /Tıkandı: Çalışma ağacı kirli/)
+  assert.doesNotMatch(card, /Bekliyor:/)
+})
+
 test("retryDelayMs backs off exponentially and respects retry-after (capped)", () => {
   assert.equal(DEFAULT_CHILD_ATTEMPTS, 9)
   assert.equal(retryDelayMs(1), 2000)
