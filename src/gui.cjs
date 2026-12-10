@@ -13,7 +13,12 @@ const AUTOWORKING_RPC = {
   id: 'auto-working',
   methods: {
     getSnapshot: {
-      input: { type: 'object', properties: {}, required: [], additionalProperties: false },
+      input: {
+        type: 'object',
+        properties: { sessionID: { type: 'string' } },
+        required: [],
+        additionalProperties: false,
+      },
       output: {
         type: 'object',
         properties: { snapshotJson: { type: 'string' } },
@@ -74,10 +79,13 @@ function formatSnapshot(s) {
   return lines.join('\n');
 }
 
-async function fetchSnapshot(ctx, directory) {
+async function fetchSnapshot(ctx, directory, sessionID) {
   const result = await ctx.client
     .rpc(AUTOWORKING_RPC)
-    .getSnapshot({}, directory ? { location: { directory } } : undefined);
+    .getSnapshot(
+      sessionID ? { sessionID } : {},
+      directory ? { location: { directory } } : undefined,
+    );
   return JSON.parse(result.snapshotJson);
 }
 
@@ -102,7 +110,7 @@ exports.default = {
       const session = ctx.sessions?.current?.();
       if (!session) return;
       try {
-        const snap = await fetchSnapshot(ctx, session.directory);
+        const snap = await fetchSnapshot(ctx, session.directory, session.id);
         const text = snap ? formatSnapshot(snap) : 'auto-working durumu alınamadı';
         await ctx.client.session.synthetic({ sessionID: session.id, text: `[auto-working]\n${text}` });
       } catch {
@@ -128,10 +136,11 @@ exports.default = {
     }
     let cached = null;
     const pollPill = async () => {
-      const directory = ctx.sessions?.current?.()?.directory;
+      const current = ctx.sessions?.current?.();
+      const directory = current?.directory;
       if (!directory) return;
       try {
-        const snapshot = await fetchSnapshot(ctx, directory);
+        const snapshot = await fetchSnapshot(ctx, directory, current?.id);
         const value = { directory, snapshot };
         cached = value;
         pillSet?.(value);

@@ -47,6 +47,7 @@ interface FormApiLike {
     state: { status: string; answer?: Record<string, unknown>; message?: string }
   }>
   cancel?: (input: { sessionID: string; formID: string; message?: string }) => Promise<void>
+  list?: (input: { sessionID: string }) => Promise<Array<{ id: string }>>
 }
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -72,14 +73,35 @@ export default Plugin.define({
         ? Math.floor(options.maxChildAttempts)
         : DEFAULT_CHILD_ATTEMPTS
 
-    const storageKey = `mission:${directory}`
+    // One mission per chat session. Runners are created lazily per session;
+    // a location-wide lock serializes iteration execution across sessions
+    // so two missions in the same tree never work at the same time.
+    let emitChanged: (() => Promise<void>) | null = null
+    const runners = new Map<string, ReturnType<typeof makeRunner>>()
+    const childOwner = new Map<string, string>()
+    let locationLockTail: Promise<void> = Promise.resolve()
+    async function acquireLocationLock(): Promise<() => void> {
+      let release!: () => void
+      const next = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const prev = locationLockTail
+      locationLockTail = prev.then(() => next)
+      await prev
+      return release
+    }
+
+    function makeRunner(sessionID: string) {
+    const storageKey = `mission:${directory}:${sessionID}`
+    const legacyStorageKey = `mission:${directory}`
     const backupDir = join(directory, ".auto-working")
-    const backupFile = join(backupDir, "state.json")
+    const backupFile = join(backupDir, `state-${sessionID}.json`)
+    const legacyBackupFile = join(backupDir, "state.json")
 
     let state: MissionState = emptyMission()
     let stopRequested = false
     let loopPromise: Promise<void> | null = null
-    let approvalSessionID: string | null = null
+    let approvalSessionID: string | null = sessionID
     let lastStatusCard: string | null = null
     let currentChildID: string | null = null
     const childSessionIDs = new Set<string>()
@@ -87,7 +109,7 @@ export default Plugin.define({
     let recentErrors: string[] = []
     let autoResume = false
     let resumeFromVerifyCandidateID: string | null = null
-    let emitChanged: (() => Promise<void>) | null = null
+    let loadPromise: Promise<void> | null = null
 
     function snapshot() {
       const latest: Record<string, number> = {}
@@ -107,6 +129,7 @@ export default Plugin.define({
 
     async function persist(): Promise<void> {
       state.updatedAt = Date.now()
+      state.approvalSessionID = sessionID
       try {
         await ctx.storage.set(storageKey, state as never)
       } catch {
@@ -120,7 +143,11 @@ export default Plugin.define({
       }
       if (state.directives.length > 0) {
         try {
-          await writeFile(join(directory, "AUTO_MISSION.md"), renderMissionMarkdown(state), "utf8")
+          await writeFile(
+            join(directory, `AUTO_MISSION-${sessionID.slice(-8)}.md`),
+            renderMissionMarkdown(state),
+            "utf8",
+          )
         } catch {
           // best effort
         }
@@ -164,11 +191,38 @@ export default Plugin.define({
           loaded = undefined
         }
       }
+      if (!loaded) {
+        // Legacy per-location state (pre per-session binding): adopt only
+        // when this session owns it (recorded approval session, or it holds
+        // the pending approval form from that mission).
+        let legacy: unknown
+        try {
+          legacy = await ctx.storage.get(legacyStorageKey)
+        } catch {
+          legacy = undefined
+        }
+        if (!legacy) {
+          try {
+            legacy = JSON.parse(await readFile(legacyBackupFile, "utf8")) as unknown
+          } catch {
+            legacy = undefined
+          }
+        }
+        if (legacy && typeof legacy === "object") {
+          const l = legacy as MissionState
+          let adopt = l.approvalSessionID === sessionID
+          if (!adopt && l.pendingFormID) {
+            adopt = await sessionHasForm(sessionID, l.pendingFormID)
+          }
+          if (adopt) loaded = legacy
+        }
+      }
       if (loaded && typeof loaded === "object") {
         const candidate = loaded as MissionState
         if (typeof candidate.status === "string" && Array.isArray(candidate.directives)) {
           state = { ...emptyMission(candidate.startedAt ?? Date.now()), ...candidate }
-          approvalSessionID = state.approvalSessionID ?? null
+          approvalSessionID = sessionID
+          state.approvalSessionID = sessionID
           const wasActive = ["planning", "awaiting_approval", "running"].includes(state.status)
           const freshShutdown =
             state.cleanShutdownAt !== null && Date.now() - state.cleanShutdownAt < 60_000
@@ -195,7 +249,7 @@ export default Plugin.define({
     }
 
     function isMissionFileLine(line: string): boolean {
-      return line.includes("AUTO_MISSION.md") || line.includes(".auto-working/")
+      return line.includes("AUTO_MISSION") || line.includes(".auto-working/")
     }
 
     function treeDirtyIgnoringMissionFiles(statusText: string): boolean {
@@ -219,7 +273,9 @@ export default Plugin.define({
           current = ""
         }
         const lines = current.split("\n").map((l) => l.trim())
-        const wanted = [".auto-working/", "AUTO_MISSION.md"].filter((w) => !lines.includes(w))
+        const wanted = [".auto-working/", "AUTO_MISSION.md", "AUTO_MISSION-*.md"].filter(
+          (w) => !lines.includes(w),
+        )
         if (wanted.length > 0) {
           const sep = current === "" || current.endsWith("\n") ? "" : "\n"
           await writeFile(excludePath, `${current}${sep}${wanted.join("\n")}\n`, "utf8")
@@ -249,6 +305,17 @@ export default Plugin.define({
     function formApi(): FormApiLike | null {
       const raw = (ctx.session as unknown as { form?: FormApiLike }).form
       return raw && typeof raw.create === "function" && typeof raw.get === "function" ? raw : null
+    }
+
+    async function sessionHasForm(sid: string, formID: string): Promise<boolean> {
+      try {
+        const api = formApi()
+        if (!api?.list) return false
+        const forms = await api.list({ sessionID: sid })
+        return forms.some((f) => f.id === formID)
+      } catch {
+        return false
+      }
     }
 
     /**
@@ -377,6 +444,7 @@ export default Plugin.define({
       if (!childID) return ""
       currentChildID = childID
       childSessionIDs.add(childID)
+      childOwner.set(childID, sessionID)
       try {
         let lastError: string | null = null
         for (let attempt = 1; attempt <= maxChildAttempts; attempt += 1) {
@@ -405,6 +473,7 @@ export default Plugin.define({
       } finally {
         currentChildID = null
         childSessionIDs.delete(childID)
+        childOwner.delete(childID)
         try {
           await ctx.session.remove({ sessionID: childID as never })
         } catch {
@@ -659,6 +728,10 @@ export default Plugin.define({
       const candidate = resumedCandidate ?? ranked[0]
       let skipWorkerOnce = !!resumedCandidate
       if (resumedCandidate) resumeFromVerifyCandidateID = null
+      // Serialize candidate execution across sessions in this location:
+      // two missions must never edit/verify/revert the same tree at once.
+      const releaseLocationLock = await acquireLocationLock()
+      try {
       await ensureMissionIgnored()
       const inRepo = await isGitRepo(directory)
       if (inRepo && !resumedCandidate) {
@@ -793,6 +866,9 @@ export default Plugin.define({
           .filter(Boolean)
           .join("\n")
         await persist()
+      }
+      } finally {
+        releaseLocationLock()
       }
     }
 
@@ -953,21 +1029,104 @@ export default Plugin.define({
       launchLoop()
     }
 
-    await load()
-    await persist()
-    if (state.pendingFormID && approvalSessionID) {
-      const staleFormID = state.pendingFormID
-      state.pendingFormID = null
-      try {
-        await formApi()?.cancel?.({
-          sessionID: approvalSessionID,
-          formID: staleFormID,
-          message: "plugin yeniden yüklendi",
-        })
-      } catch {
-        // already settled
+    async function ensureLoaded(): Promise<void> {
+      loadPromise ??= (async () => {
+        await load()
+        await persist()
+        if (state.pendingFormID && approvalSessionID) {
+          const staleFormID = state.pendingFormID
+          state.pendingFormID = null
+          try {
+            await formApi()?.cancel?.({
+              sessionID: approvalSessionID,
+              formID: staleFormID,
+              message: "plugin yeniden yüklendi",
+            })
+          } catch {
+            // already settled
+          }
+          await persist()
+        }
+        if (autoResume) {
+          launchLoop()
+          await notify("Plugin yeniden yüklendi; mission kaldığı yerden sürdürülüyor.")
+        }
+      })()
+      return loadPromise
+    }
+
+    return {
+      sessionID,
+      ensureLoaded,
+      handleCommand,
+      snapshot,
+      get state() {
+        return state
+      },
+      isChild: (id: string) => childSessionIDs.has(id),
+      permissionDecision: (event: {
+        sessionID: string
+        agent?: string
+        action: string
+        resources: readonly string[]
+        effect: string
+        message?: string
+      }) => {
+        const isWorker =
+          event.agent === "auto-worker" ||
+          event.agent === "auto-reviewer" ||
+          childSessionIDs.has(String(event.sessionID))
+        if (!isWorker) return
+        const action = event.action.toLowerCase()
+        if (event.agent === "auto-reviewer" && ["edit", "write", "shell", "bash"].includes(action)) {
+          event.effect = "deny"
+          event.message = "auto-reviewer yalnızca okur"
+          return
+        }
+        const decision = decidePermission({ action: event.action, resources: event.resources })
+        if (decision.effect !== "ask") {
+          event.effect = decision.effect
+          event.message = decision.reason
+        }
+      },
+      noteToolError: (event: { status: string; error?: unknown }) => {
+        if (event.status === "error") {
+          recentErrors.push(event.error instanceof Error ? event.error.message : "tool error")
+          if (recentErrors.length > 20) recentErrors = recentErrors.slice(-20)
+        }
+      },
+      cleanup: async () => {
+        stopRequested = true
+        state.cleanShutdownAt = Date.now()
+        try {
+          await ctx.storage.set(storageKey, state as never)
+        } catch {
+          // a hard kill simply loses the marker and falls back to resume-ask
+        }
+        if (currentChildID) {
+          try {
+            await ctx.session.interrupt({ sessionID: currentChildID as never, resume: false })
+          } catch {
+            // child may already be idle
+          }
+        }
+      },
+    }
+    }
+
+    async function getRunner(sessionID: string) {
+      let runner = runners.get(sessionID)
+      if (!runner) {
+        runner = makeRunner(sessionID)
+        runners.set(sessionID, runner)
       }
-      await persist()
+      await runner.ensureLoaded()
+      return runner
+    }
+
+    function runnerForChild(sessionID: string) {
+      const owner = childOwner.get(sessionID)
+      return owner ? runners.get(owner) : undefined
     }
 
     await ctx.agent.transform((editor) => {
@@ -995,71 +1154,48 @@ export default Plugin.define({
         description:
           "auto-working: sürekli iyileştirme başlat/durdur/durum/devam/ekle. Kullanım: /auto <direktifler> | stop | status | resume | add <yeni yön>",
         execute: async ({ sessionID, prompt }) => {
-          await handleCommand(String(sessionID), typeof prompt.text === "string" ? prompt.text : "")
+          const runner = await getRunner(String(sessionID))
+          await runner.handleCommand(String(sessionID), typeof prompt.text === "string" ? prompt.text : "")
         },
       })
     })
 
     await ctx.permission.hook("evaluate", (event) => {
-      // Policy governs plugin-spawned worker/reviewer sessions only. The
-      // user's own sessions keep their normal permission rules untouched.
-      const isWorker =
-        event.agent === "auto-worker" ||
-        event.agent === "auto-reviewer" ||
-        childSessionIDs.has(String(event.sessionID))
-      if (!isWorker) {
-        return
-      }
-      const action = event.action.toLowerCase()
-      if (
-        event.agent === "auto-reviewer" &&
-        ["edit", "write", "shell", "bash"].includes(action)
-      ) {
-        event.effect = "deny"
-        event.message = "auto-reviewer yalnızca okur"
-        return
-      }
-      const decision = decidePermission({ action: event.action, resources: event.resources })
-      if (decision.effect !== "ask") {
-        event.effect = decision.effect
-        event.message = decision.reason
-      }
+      const runner =
+        runnerForChild(String(event.sessionID)) ??
+        [...runners.values()].find((r) => r.isChild(String(event.sessionID)))
+      runner?.permissionDecision(event)
     })
 
     await ctx.tool.hook("execute.after", (event) => {
-      if (event.status === "error") {
-        recentErrors.push(event.error instanceof Error ? event.error.message : "tool error")
-        if (recentErrors.length > 20) recentErrors = recentErrors.slice(-20)
-      }
+      runnerForChild(String(event.sessionID))?.noteToolError(event)
     })
 
     const registration = await ctx.rpc.register(AutoWorking, {
-      getSnapshot: async () => ({ snapshotJson: JSON.stringify(snapshot()) }),
+      getSnapshot: async (input) => {
+        const sid = (input as { sessionID?: unknown } | undefined)?.sessionID
+        if (typeof sid === "string" && sid) {
+          const runner = await getRunner(sid)
+          return { snapshotJson: JSON.stringify(runner.snapshot()) }
+        }
+        const all = [...runners.values()]
+        const active = all.find((r) =>
+          ["planning", "awaiting_approval", "running", "blocked"].includes(r.state.status),
+        )
+        const fallback = active ?? all[0]
+        return {
+          snapshotJson: JSON.stringify(
+            fallback ? fallback.snapshot() : { ...emptyMission(), approvalSessionID: null },
+          ),
+        }
+      },
     })
     emitChanged = async () => {
       await registration.events.emit("changed", {})
     }
 
-    if (autoResume) {
-      launchLoop()
-      await notify("Plugin yeniden yüklendi; mission kaldığı yerden sürdürülüyor.")
-    }
-
     return async () => {
-      stopRequested = true
-      state.cleanShutdownAt = Date.now()
-      try {
-        await ctx.storage.set(storageKey, state as never)
-      } catch {
-        // a hard kill simply loses the marker and falls back to resume-ask
-      }
-      if (currentChildID) {
-        try {
-          await ctx.session.interrupt({ sessionID: currentChildID as never, resume: false })
-        } catch {
-          // child may already be idle
-        }
-      }
+      for (const runner of runners.values()) await runner.cleanup()
     }
   },
 })

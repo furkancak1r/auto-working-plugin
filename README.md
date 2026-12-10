@@ -42,6 +42,9 @@ Config değişikliği canlı reload edilir; restart gerekmez (`/reload` zorla ye
   `/auto add <yeni yön>` çalışırken direktif ekleme (steer).
 - Durum normal sohbette de görünür: `/goal`'daki gibi session'a kalıcı bir
   `auto-working` durum kartı (instructions entry) bırakılır; her turda güncellenir.
+- **Her sohbetin kendi auto'su vardır:** Mission state'i session bazlıdır; bir
+  sohbette başlatılan mission diğer sohbetlerde görünmez. Aynı projedeki iki
+  mission'ın turları çakışmayı önlemek için sıra ile koşar.
 - `/autopanel` komutu mission durumunu sohbete yazar (Desktop ve TUI).
 - **Desktop:** Yan panel yoktur; yönetim sohbettendir. Input alanının üstündeki
   ilerleme bildirimi (composer pill) durumu ve **Onayla / Reddet / Durdur /
