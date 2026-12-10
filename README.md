@@ -39,8 +39,14 @@ Config değişikliği canlı reload edilir; restart gerekmez (`/reload` zorla ye
   reviewer child → geçerse checkpoint commit, kötüleşirse düzelt→geri al→sıradaki.
 - `/auto status` durum, `/auto stop` durdurma, `/auto resume` devam,
   `/auto add <yeni yön>` çalışırken direktif ekleme (steer).
-- `/autopanel` TUI paneli: direktif ilerlemesi, ölçüm trendi (son değerler), kuyruk,
-  son adaylar, öğrenme hafızası. Alt çubukta durum özeti de görünür.
+- `/autopanel` paneli (terminal TUI ve Desktop GUI): direktif ilerlemesi, ölçüm
+  trendi (son değerler), kuyruk, son adaylar, öğrenme hafızası. Alt çubukta/şeritte
+  durum özeti de görünür.
+- **Desktop:** Yan panelde `auto-working` sekmesi (+ menüsünden açılır), komut
+  paletinde/`/` menüsünde `/autopanel`, pencerede alt durum şeridi. Paneldeki
+  **Onayla / Reddet / Durdur / Devam et** butonları mission'ı doğrudan yönetir;
+  onay formu Desktop'ta render edilmese bile butonlar ve sohbete düz `onay`
+  yazmak çalışır.
 
 ## Güvenlik modeli
 
@@ -55,6 +61,8 @@ Config değişikliği canlı reload edilir; restart gerekmez (`/reload` zorla ye
 - Durum: plugin storage + yedek olarak `<repo>/.auto-working/state.json` (`.git/info/exclude` ile yerelde dışlanır, ağaç kirlenmez).
 - İnsan-okur aynası: `<repo>/AUTO_MISSION.md`.
 - Servis restart sonrası yarıda kalan mission `blocked` olur; `/auto resume` sorulur.
+- Plugin **reload**'unda (kod değişikliği) loop otomatik kaldığı yerden sürer:
+  çalışan aday verify aşamasından devam eder, onay formu tazelenir.
 
 ## Bilinen sınırlar (MVP)
 

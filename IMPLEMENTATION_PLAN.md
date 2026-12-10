@@ -6,6 +6,8 @@ Checkpoint notları:
 - Canlı smoke (servis 2.5.1, izole git repo): `/auto` → planner 6 aday → form onayı → 4 aday worker+verify+review döngüsünden geçip checkpoint commit'lendi → `/auto stop` doğrulandı.
 - Form yolu canlı servisde çalışıyor; eski host fallback'i synthetic+polling olarak korundu.
 - TUI panel: tip kontrolü + RPC canlı doğrulandı; slot render'ı bu ortamda görsel olarak doğrulanamadı.
+- Desktop GUI part'ı eklendi (`src/gui.cjs`): yan panel sekmesi, `session.panel` menü girişi, `/autopanel` komutu, alt durum şeridi, Onayla/Reddet/Durdur/Devam et butonları (sohbet `onay` kanalıyla aynı yolu kullanır). Servis plugin listesinde `gui: true` görüldü.
+- Reload-resume: plugin reload'unda temiz kapanış işaretiyle loop otomatik sürer; çalışan aday worker turunu atlayıp verify'den devam eder. Sert restartta eski davranış (blocked + `/auto resume`) korunur.
 
 ## Amaç
 
