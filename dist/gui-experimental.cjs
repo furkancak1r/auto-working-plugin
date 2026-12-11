@@ -132,9 +132,10 @@ exports.default = {
       }
     };
 
-    // Composer pill state, polled per current session directory. A Solid
-    // signal (host-provided in windows) makes show() re-run on updates;
-    // without it the pill still appears on mount/refresh.
+    // Composer pill state: per-session snapshot cache. A Solid signal
+    // (host-provided in windows) holds a Map copy so show() re-runs when
+    // any session's snapshot changes; switching tabs fetches that session
+    // immediately instead of waiting for the next poll.
     let pillGet = null;
     let pillSet = null;
     try {
@@ -148,31 +149,42 @@ exports.default = {
       pillGet = null;
       pillSet = null;
     }
-    let cached = null;
-    const pollPill = async () => {
-      const current = ctx.sessions?.current?.();
-      const directory = current?.directory;
-      if (!directory) return;
+    const cache = new Map();
+    const fetchFor = async (session) => {
+      if (!session?.id || !session?.directory) return;
       try {
-        const snapshot = await fetchSnapshot(ctx, directory, current?.id);
-        const value = { directory, snapshot };
-        cached = value;
-        pillSet?.(value);
+        const snapshot = await fetchSnapshot(ctx, session.directory, session.id);
+        cache.set(session.id, { directory: session.directory, snapshot });
+        pillSet?.(new Map(cache));
       } catch {
-        cached = null;
-        pillSet?.(null);
+        cache.delete(session.id);
+        pillSet?.(new Map(cache));
       }
     };
+    const pollPill = async () => {
+      const current = ctx.sessions?.current?.();
+      if (current) await fetchFor(current);
+    };
     void pollPill();
-    const timer = setInterval(() => void pollPill(), 2500);
+    const timer = setInterval(() => void pollPill(), 1000);
+    try {
+      ctx.client.rpc(AUTOWORKING_RPC).events?.on?.('changed', () => void pollPill());
+    } catch {
+      // polling above still keeps the pill fresh
+    }
 
     try {
       if (gui?.ComposerPill) {
         ctx.add(gui.ComposerPill, {
           id: 'status',
           show: (input) => {
-            const value = pillGet ? pillGet() : cached;
-            const s = value?.directory === input?.session?.directory ? value.snapshot : null;
+            const active = pillGet ? pillGet() : cache;
+            const value = active?.get?.(input?.session?.id) ?? cache.get(input?.session?.id);
+            if (!value) {
+              void fetchFor(input?.session);
+              return undefined;
+            }
+            const s = value.snapshot;
             if (!s || s.status === 'idle') return undefined;
             // Only the session that started the mission shows the pill;
             // other sessions in the same project stay auto-free.
