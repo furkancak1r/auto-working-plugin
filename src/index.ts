@@ -560,7 +560,7 @@ export default Plugin.define({
           const attemptPrompt =
             attempt === 1
               ? promptText
-              : `${promptText}\n\nPrevious attempt failed (${lastError ?? "empty response"}). Try again and complete the task.`
+              : `Continue the same task. Previous attempt failed (${lastError ?? "empty response"}). Complete it and reply exactly as originally requested.`
           ownPrompts.push(attemptPrompt)
           await ctx.session.prompt({ sessionID: childID as never, text: attemptPrompt })
           await ctx.session.wait({ sessionID: childID as never })
@@ -636,9 +636,13 @@ export default Plugin.define({
         .join("\n")
       const failures = state.learning
         .filter((e) => e.outcome === "failure")
+        .slice(-20)
         .map((e) => `- ${e.approach}: ${e.reason}`)
         .join("\n")
-      const existing = state.candidates.map((c) => `- ${c.title} (${c.status})`).join("\n")
+      const existing = state.candidates
+        .slice(-30)
+        .map((c) => `- ${c.title} (${c.status})`)
+        .join("\n")
       return [
         `You are planning improvement candidates for the repository at ${directory}.`,
         mode === "initial"
@@ -934,32 +938,32 @@ export default Plugin.define({
       let fixContext = ""
       for (;;) {
         if (stopRequested) return false
+        // Fix rounds reuse this session's context: a short continuation
+        // prompt carries only the new failure details, not the full task
+        // restatement, so long sessions do not accumulate prompt copies.
+        const workerPromptText = fixContext
+          ? `Fix these problems in your previous attempt at "${candidate.title}":\n${fixContext}\n\nComplete the same candidate and end with a short summary of changed files and results.`
+          : [
+              `Implement exactly this improvement candidate in ${directory}.`,
+              `Title: ${candidate.title}`,
+              `Approach: ${candidate.approach}`,
+              candidate.note ? `Note: ${candidate.note}` : "",
+              "",
+              "Rules: only this candidate; no scope creep; never push/deploy/delete recursively/use sudo/touch secrets.",
+              state.verifyCommands.length > 0
+                ? `Verification commands (an independent runner will also execute them): ${state.verifyCommands.join(" ; ")}`
+                : "No verification commands were detected for this repository.",
+              candidate.metric
+                ? `Measurement: the plugin measures "${candidate.metric.name}" (${candidate.metric.direction} is better) before/after itself; if you run it too, report the number you saw.`
+                : "This candidate has no metric; correctness evidence is tests + review.",
+              "",
+              "End your reply with a short summary of changed files and results.",
+            ]
+              .filter(Boolean)
+              .join("\n")
         const workerText = skipWorkerOnce
           ? ""
-          : await runChild(
-          "auto-worker",
-          candidate.title,
-          [
-            `Implement exactly this improvement candidate in ${directory}.`,
-            `Title: ${candidate.title}`,
-            `Approach: ${candidate.approach}`,
-            candidate.note ? `Note: ${candidate.note}` : "",
-            fixContext ? `\nPrevious attempt failed. Fix these problems:\n${fixContext}` : "",
-            "",
-            "Rules: only this candidate; no scope creep; never push/deploy/delete recursively/use sudo/touch secrets.",
-            state.verifyCommands.length > 0
-              ? `Verification commands (an independent runner will also execute them): ${state.verifyCommands.join(" ; ")}`
-              : "No verification commands were detected for this repository.",
-            candidate.metric
-              ? `Measurement: the plugin measures "${candidate.metric.name}" (${candidate.metric.direction} is better) before/after itself; if you run it too, report the number you saw.`
-              : "This candidate has no metric; correctness evidence is tests + review.",
-            "",
-            "End your reply with a short summary of changed files and results.",
-          ]
-            .filter(Boolean)
-            .join("\n"),
-          { inPlace: true },
-        )
+          : await runChild("auto-worker", candidate.title, workerPromptText, { inPlace: true })
         void workerText
         const ranWorker = !skipWorkerOnce
         skipWorkerOnce = false
@@ -992,7 +996,7 @@ export default Plugin.define({
           [
             `Review this candidate diff. Candidate: ${candidate.title}`,
             `Approach: ${candidate.approach}`,
-            `Verification output:\n${verifySummary.slice(0, 4000)}`,
+            `Verification output:\n${verifySummary.slice(-4000)}`,
             "",
             "Diff:",
             diff.slice(0, 30000) || "(empty diff)",
@@ -1034,8 +1038,8 @@ export default Plugin.define({
         candidate.fixAttempts = fixAttempts
         fixContext = [
           `Problem: ${verdict.reason}`,
-          verifyOk ? "" : `Verification failures:\n${verifySummary.slice(0, 4000)}`,
-          reviewOk ? "" : `Reviewer:\n${reviewText.slice(0, 3000)}`,
+          verifyOk ? "" : `Verification failures:\n${verifySummary.slice(-1500)}`,
+          reviewOk ? "" : `Reviewer:\n${reviewText.slice(-1500)}`,
         ]
           .filter(Boolean)
           .join("\n")
