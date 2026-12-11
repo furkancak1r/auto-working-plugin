@@ -41,6 +41,7 @@ import {
 } from "./exec.ts"
 import { renderMissionMarkdown } from "./render.ts"
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises"
+import { homedir } from "node:os"
 import { join } from "node:path"
 
 const WORKER_SYSTEM = `You are an auto-working worker. Implement exactly the single assigned improvement candidate. Do not expand scope. Never push, deploy, delete recursively, use sudo, or touch secret files. Run the verification commands you are given when asked. End with a short summary: changed files, commands run and their results, and any measured value you observed.`
@@ -105,10 +106,14 @@ export default Plugin.define({
     function makeRunner(sessionID: string) {
     const storageKey = `mission:${directory}:${sessionID}`
     const legacyStorageKey = `mission:${directory}`
-    const backupDir = join(directory, ".auto-working")
     const safeSessionID = sessionID.replace(/[^A-Za-z0-9_-]/g, "_")
-    const backupFile = join(backupDir, `state-${safeSessionID}.json`)
-    const legacyBackupFile = join(backupDir, "state.json")
+    // Backup lives outside the project: an in-repo state file that ends up
+    // tracked makes every persist dirty the tree and blocks candidate
+    // selection. In-repo legacy backups remain readable as a fallback.
+    const backupDir = join(homedir(), ".local", "share", "opencode", "auto-working")
+    const backupFile = join(backupDir, `${notifyDedupeKey(directory, "::backup")}-${safeSessionID}.json`)
+    const legacyBackupFile = join(directory, ".auto-working", "state.json")
+    const legacySessionBackupFile = join(directory, ".auto-working", `state-${safeSessionID}.json`)
 
     let state: MissionState = emptyMission()
     let stopRequested = false
@@ -213,6 +218,13 @@ export default Plugin.define({
         }
       }
       if (!loaded) {
+        try {
+          loaded = JSON.parse(await readFile(legacySessionBackupFile, "utf8")) as unknown
+        } catch {
+          loaded = undefined
+        }
+      }
+      if (!loaded) {
         // Legacy per-location state (pre per-session binding): adopt only
         // when this session owns it (recorded approval session, or it holds
         // the pending approval form from that mission).
@@ -269,6 +281,19 @@ export default Plugin.define({
               const current = state.candidates.find((c) => c.status === "running")
               if (current) resumeFromVerifyCandidateID = current.id
             }
+          } else if (
+            state.status === "blocked" &&
+            state.blockedReason?.includes("yeni aday bulunamadı") &&
+            state.candidates.some((c) => c.status === "queued")
+          ) {
+            // Inconsistent persisted state (blocked for "no candidate" while
+            // the queue is non-empty, e.g. written by a previous instance
+            // racing a reload): heal on load and keep working.
+            state.status = "running"
+            state.blockedReason = null
+            autoResume = true
+            const current = state.candidates.find((c) => c.status === "running")
+            if (current) resumeFromVerifyCandidateID = current.id
           }
         }
       }
@@ -1284,6 +1309,7 @@ export default Plugin.define({
           // best effort
         }
         await rm(backupFile, { force: true }).catch(() => {})
+        await rm(legacySessionBackupFile, { force: true }).catch(() => {})
         try {
           await ctx.session.instructions.entry.remove({
             sessionID: sessionID as never,
