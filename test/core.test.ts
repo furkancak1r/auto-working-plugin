@@ -15,6 +15,7 @@ import {
   type LearningEntry,
   extractAssistantText,
   extractTextByRole,
+  extractTurnText,
   notifyDedupeKey,
   parseApprovalAnswer,
   userRequestedAutoStart,
@@ -187,6 +188,21 @@ test("Turkish uppercase and decimal commas survive directive/approval parsing", 
   assert.equal(parseApprovalAnswer("ONAY"), "approve")
 })
 
+test("extractTurnText ignores assistant replies to external user steers", () => {
+  const own = new Set(["görevi yap"])
+  const clean = [
+    { type: "user", payload: { text: "görevi yap" } },
+    { type: "assistant", content: [{ type: "text", text: "yaptım özet" }] },
+  ]
+  assert.equal(extractTurnText(clean, own), "yaptım özet")
+  const steered = [
+    { type: "user", payload: { text: "görevi yap" } },
+    { type: "user", payload: { text: "dur bunu yapma başka şey yap" } },
+    { type: "assistant", content: [{ type: "text", text: "başka şeyi yaptım" }] },
+  ]
+  assert.equal(extractTurnText(steered, own), "")
+})
+
 test("userRequestedAutoStart requires explicit auto create/start intent", () => {
   assert.equal(userRequestedAutoStart("bunun için kendine auto oluştur"), true)
   assert.equal(userRequestedAutoStart("bu konu için auto başlat"), true)
@@ -211,6 +227,8 @@ test("validateMetricCommand allowlists simple runners and rejects shell tricks",
   assert.equal(validateMetricCommand("cat .env").ok, false)
   assert.equal(validateMetricCommand(".venv/bin/python -m pytest tests/test_transcript.py").ok, true)
   assert.equal(validateMetricCommand("uv run pytest -q").ok, true)
+  assert.equal(validateMetricCommand("grep -c x .env").ok, false)
+  assert.equal(validateMetricCommand("node scripts/bench.mjs .env.local").ok, false)
 })
 
 test("renderStatusCard shows directive progress, active candidate and queue at a glance", () => {

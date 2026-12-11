@@ -54,6 +54,9 @@ test("revertTo restores tracked files and only removes candidate-created untrack
     assert.equal(await readFile(join(dir, "a.txt"), "utf8"), "v1\n")
     assert.equal(await readFile(join(dir, "user.txt"), "utf8"), "keep me\n")
     await assert.rejects(access(join(dir, "worker.txt")))
+    // Worker file is quarantined, not destroyed.
+    const quarantined = join(dir, ".auto-working", `reverted-${sha.slice(0, 8)}`, "worker.txt")
+    assert.equal(await readFile(quarantined, "utf8"), "worker file\n")
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

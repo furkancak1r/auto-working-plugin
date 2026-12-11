@@ -55,6 +55,9 @@ export function validateMetricCommand(cmd: string | null | undefined): { ok: boo
     return { ok: false, reason: "shell chaining, redirection or substitution is not allowed" }
   }
   if (METRIC_DENY.test(unquoted)) return { ok: false, reason: "dangerous command rejected" }
+  if (/(^|[\s/])(\.env(\.|$)|id_rsa|\.pem\b|credentials|\.ssh(\/|$))/.test(unquoted)) {
+    return { ok: false, reason: "secret paths are not allowed in metric commands" }
+  }
   const stripped = noRedirect.replace(/^(\/usr\/bin\/)?time\s+(-p\s+)?/, "")
   const first = stripped.split(/\s+/)[0] ?? ""
   const base = first.split("/").pop() ?? ""
@@ -633,6 +636,40 @@ export function extractTextByRole(messages: unknown[], role: string, fromIndex =
 }
 
 export function extractAssistantText(messages: unknown[]): string {
+  return extractTextByRole(messages, "assistant")
+}
+
+/**
+ * Assistant text belonging to our own prompt(s) in an in-place session.
+ * If the user steered/redirected mid-turn (a user message that is not one
+ * of our prompts), the outcome is inconclusive: return "" so the caller
+ * retries instead of mistaking the user's thread for worker success.
+ */
+export function extractTurnText(messages: unknown[], ownPromptTexts: ReadonlySet<string>): string {
+  const roleOf = (m: unknown): string => {
+    if (!m || typeof m !== "object") return ""
+    const o = m as Record<string, unknown>
+    if (typeof o.role === "string") return o.role
+    if (
+      typeof o.type === "string" &&
+      ["user", "assistant", "system", "synthetic", "compaction"].includes(o.type)
+    ) {
+      return o.type
+    }
+    const info = o.info as Record<string, unknown> | undefined
+    if (info && typeof info.role === "string") return info.role
+    return ""
+  }
+  let sawOwnPrompt = false
+  for (const m of messages) {
+    if (roleOf(m) !== "user") continue
+    const text = extractTextByRole([m], "user").trim()
+    if (ownPromptTexts.has(text)) {
+      sawOwnPrompt = true
+    } else if (sawOwnPrompt) {
+      return ""
+    }
+  }
   return extractTextByRole(messages, "assistant")
 }
 

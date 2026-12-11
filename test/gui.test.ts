@@ -27,6 +27,7 @@ test("gui is chat-first: composer pill + slash command, no side panel", () => {
   assert.match(source, /auto · tıkandı/)
   // Tab switches must fetch that session immediately, not wait for poll.
   assert.match(source, /void fetchFor\(input\?\.session\)/)
+  assert.match(source, /failAt/)
   assert.match(source, /new Map\(cache\)/)
   assert.match(source, /shortReason/)
   assert.match(source, /Tıkandı: \$\{String\(s\.blockedReason\)/)

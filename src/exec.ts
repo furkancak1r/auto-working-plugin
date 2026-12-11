@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process"
-import { readFile, rm } from "node:fs/promises"
-import { join } from "node:path"
+import { mkdir, readFile, rename } from "node:fs/promises"
+import { dirname, join } from "node:path"
 
 export interface ExecResult {
   ok: boolean
@@ -77,9 +77,11 @@ export async function diffSince(cwd: string, sha: string | null): Promise<string
 }
 
 /**
- * Restore sha, removing only untracked files that did not exist at
- * candidate start. A blanket `git clean -fd` could delete files the user
- * created in another session while the candidate was running.
+ * Restore sha, quarantining (not deleting) untracked files that did not
+ * exist at candidate start into .auto-working/reverted-<sha8>/. Files the
+ * user created in another session during the candidate are indistinguishable
+ * from worker-created ones, so nothing is ever destroyed — the tree just
+ * becomes clean again and anything can be recovered from quarantine.
  */
 export async function revertTo(
   cwd: string,
@@ -90,9 +92,16 @@ export async function revertTo(
   if (!reset.ok) return reset
   const preserve = new Set(preserveUntracked)
   const now = await untrackedFiles(cwd)
+  const quarantine = join(cwd, ".auto-working", `reverted-${sha.slice(0, 8)}`)
   for (const file of now) {
     if (preserve.has(file)) continue
-    await rm(join(cwd, file), { force: true }).catch(() => {})
+    const dest = join(quarantine, file)
+    try {
+      await mkdir(dirname(dest), { recursive: true })
+      await rename(join(cwd, file), dest)
+    } catch {
+      // leave the file in place; the next candidate's clean check will surface it
+    }
   }
   return { ok: true, stdout: "", stderr: "", code: 0 }
 }

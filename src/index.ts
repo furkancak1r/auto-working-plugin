@@ -8,6 +8,7 @@ import {
   evaluateCandidate,
   extractAssistantText,
   extractTextByRole,
+  extractTurnText,
   isStuck,
   latestMetric,
   notifyDedupeKey,
@@ -105,7 +106,8 @@ export default Plugin.define({
     const storageKey = `mission:${directory}:${sessionID}`
     const legacyStorageKey = `mission:${directory}`
     const backupDir = join(directory, ".auto-working")
-    const backupFile = join(backupDir, `state-${sessionID}.json`)
+    const safeSessionID = sessionID.replace(/[^A-Za-z0-9_-]/g, "_")
+    const backupFile = join(backupDir, `state-${safeSessionID}.json`)
     const legacyBackupFile = join(backupDir, "state.json")
 
     let state: MissionState = emptyMission()
@@ -163,7 +165,7 @@ export default Plugin.define({
       if (state.directives.length > 0) {
         try {
           await writeFile(
-            join(directory, `AUTO_MISSION-${sessionID.slice(-8)}.md`),
+            join(directory, `AUTO_MISSION-${safeSessionID.slice(-8)}.md`),
             renderMissionMarkdown(state),
             "utf8",
           )
@@ -527,18 +529,22 @@ export default Plugin.define({
       childOwner.set(childID, sessionID)
       try {
         let lastError: string | null = null
+        const ownPrompts: string[] = []
         for (let attempt = 1; attempt <= maxChildAttempts; attempt += 1) {
           const attemptPrompt =
             attempt === 1
               ? promptText
               : `${promptText}\n\nPrevious attempt failed (${lastError ?? "empty response"}). Try again and complete the task.`
+          ownPrompts.push(attemptPrompt)
           const baseline = inPlace ? (await sessionMessages(childID)).length : 0
           await ctx.session.prompt({ sessionID: childID as never, text: attemptPrompt })
           await ctx.session.wait({ sessionID: childID as never })
           await delay(300)
           const messages = await sessionMessages(childID)
           const sliced = inPlace ? messages.slice(baseline) : messages
-          const text = extractAssistantText(sliced)
+          const text = inPlace
+            ? extractTurnText(sliced, new Set(ownPrompts))
+            : extractAssistantText(sliced)
           if (text) return text
           const errObj = findChildError(sliced)
           lastError = errObj?.message ?? "empty response"
@@ -1296,6 +1302,22 @@ export default Plugin.define({
       return runner
     }
 
+    /**
+     * Read-only peek for snapshot queries: never retains a pristine idle
+     * runner, so merely viewing panels in many sessions cannot grow the
+     * runner map without bound.
+     */
+    async function peekRunner(sessionID: string) {
+      const existing = runners.get(sessionID)
+      if (existing) return existing
+      const runner = await getRunner(sessionID)
+      const st = runner.state
+      const pristine =
+        st.status === "idle" && st.directives.length === 0 && st.candidates.length === 0 && st.iteration === 0
+      if (pristine) runners.delete(sessionID)
+      return runner
+    }
+
     function runnerForChild(sessionID: string) {
       const owner = childOwner.get(sessionID)
       return owner ? runners.get(owner) : undefined
@@ -1408,7 +1430,7 @@ export default Plugin.define({
       getSnapshot: async (input) => {
         const sid = (input as { sessionID?: unknown } | undefined)?.sessionID
         if (typeof sid === "string" && sid) {
-          const runner = await getRunner(sid)
+          const runner = await peekRunner(sid)
           return { snapshotJson: JSON.stringify(runner.snapshot()) }
         }
         const all = [...runners.values()]
@@ -1438,10 +1460,19 @@ export default Plugin.define({
     // service restart continues them even before anyone opens a session.
     try {
       const prefix = `mission:${directory}:`
-      const page = await ctx.storage.scan({ prefix, limit: 100 })
-      for (const entry of page.entries) {
-        const sid = entry.key.slice(prefix.length)
-        if (sid) await getRunner(sid)
+      let cursor: string | undefined
+      for (let pageNo = 0; pageNo < 10; pageNo += 1) {
+        const page = await ctx.storage.scan({
+          prefix,
+          limit: 100,
+          ...(cursor ? { after: cursor } : {}),
+        })
+        for (const entry of page.entries) {
+          const sid = entry.key.slice(prefix.length)
+          if (sid) await getRunner(sid)
+        }
+        cursor = page.next
+        if (!cursor) break
       }
     } catch {
       // storage unavailable: runners lazy-load on first use

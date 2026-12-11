@@ -150,14 +150,17 @@ exports.default = {
       pillSet = null;
     }
     const cache = new Map();
+    const failAt = new Map();
     const fetchFor = async (session) => {
       if (!session?.id || !session?.directory) return;
       try {
         const snapshot = await fetchSnapshot(ctx, session.directory, session.id);
         cache.set(session.id, { directory: session.directory, snapshot });
+        failAt.delete(session.id);
         pillSet?.(new Map(cache));
       } catch {
         cache.delete(session.id);
+        failAt.set(session.id, Date.now());
         pillSet?.(new Map(cache));
       }
     };
@@ -181,7 +184,8 @@ exports.default = {
             const active = pillGet ? pillGet() : cache;
             const value = active?.get?.(input?.session?.id) ?? cache.get(input?.session?.id);
             if (!value) {
-              void fetchFor(input?.session);
+              const lastFail = failAt.get(input?.session?.id);
+              if (!lastFail || Date.now() - lastFail > 5000) void fetchFor(input?.session);
               return undefined;
             }
             const s = value.snapshot;
