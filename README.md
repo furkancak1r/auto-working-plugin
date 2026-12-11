@@ -38,6 +38,11 @@ npm paketi yayınlandıktan sonra aynı plugin tek satırla da kurulabilir:
 /auto 5 kat hızlansın, dizini düzenle, kaliteyi artır
 ```
 
+AI'ın kendisinin başlatması da mümkün — ama yalnızca senin açık isteğinle:
+sohbette "bu konu için kendine auto oluştur" dediğinde model `auto_working_start`
+aracını çağırır. Sunucu tarafında son mesajında açık bir başlatma isteği yoksa
+çağrı reddedilir; plan yine de onayından geçer.
+
 - Plan çıkarılır, tek form/mesaj onayı istenir (`onay` / `iptal`).
 - Sonrası tur tur: aday seç → worker uygular → doğrulama komutları + ölçüm →
   reviewer child → geçerse checkpoint commit, kötüleşirse düzelt→geri al→sıradaki.

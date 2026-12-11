@@ -19,6 +19,7 @@ import {
   renderStatusCard,
   retryDelayMs,
   trLower,
+  userRequestedAutoStart,
   validateMetricCommand,
   DEFAULT_CHILD_ATTEMPTS,
   refreshDirectiveProgress,
@@ -1316,6 +1317,67 @@ export default Plugin.define({
           { action: "shell", resource: "**", effect: "deny" },
           { action: "bash", resource: "**", effect: "deny" },
         ]
+      })
+    })
+
+    // Model-callable start tool. The server-side gate re-checks the user's
+    // latest message in this session: without an explicit "auto oluştur /
+    // başlat" instruction from the user, the call is refused — the model
+    // can never start a mission on its own initiative. Worker/reviewer
+    // sessions are refused outright.
+    await ctx.tool.transform((editor) => {
+      editor.namespace({
+        name: "auto_working",
+        description: "auto-working sürekli iyileştirme mission'ı araçları",
+      })
+      editor.add({
+        name: "start",
+        description:
+          "Bu oturum için auto-working mission'ı başlatır. YALNIZCA kullanıcı bu sohbette açıkça auto oluşturmamı/başlatmamı istediğinde çağır; asla kendi başına çağırma. directives: kullanıcının istediği yönlerin kısa özeti (örn. 'kaliteyi artır, npm test yeşil kalsın').",
+        input: {
+          type: "object",
+          properties: { directives: { type: "string" } },
+          required: ["directives"],
+          additionalProperties: false,
+        },
+        options: { namespace: "auto_working", codemode: true },
+        execute: async (input, context) => {
+          const sid = String(context.sessionID)
+          if (context.agent === "auto-worker" || context.agent === "auto-reviewer") {
+            return { content: "Worker/reviewer oturumları auto başlatamaz." }
+          }
+          const runner = await getRunner(sid)
+          const active = ["planning", "awaiting_approval", "running", "blocked"].includes(
+            runner.state.status,
+          )
+          if (active) {
+            return {
+              content: `Bu oturumda zaten aktif bir auto mission var (${runner.state.status}). Önce kullanıcının onayıyla /auto stop veya /auto resume kullan.`,
+            }
+          }
+          let lastUserText = ""
+          try {
+            const messages = (await ctx.session.context({
+              sessionID: sid as never,
+            })) as unknown[]
+            lastUserText = extractTextByRole(messages, "user")
+          } catch {
+            lastUserText = ""
+          }
+          if (!userRequestedAutoStart(lastUserText)) {
+            return {
+              content:
+                "Bu araç yalnızca kullanıcı bu sohbette açıkça auto oluşturmamı/başlatmamı istediğinde çalışır. Önce kullanıcıdan açık onay iste ('bu konu için auto oluştur' demesini bekle), sonra tekrar dene.",
+            }
+          }
+          const rawDirectives = (input as { directives?: unknown } | undefined)?.directives
+          const directives =
+            typeof rawDirectives === "string" && rawDirectives.trim() ? rawDirectives.trim() : lastUserText
+          await runner.handleCommand(sid, directives)
+          return {
+            content: `auto-working başlatıldı: ${directives}. Plan hazırlanıyor; onay bu sohbette sorulacak, turlar burada görünecek.`,
+          }
+        },
       })
     })
 

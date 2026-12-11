@@ -257,6 +257,18 @@ export function createMission(directiveText: string, now = Date.now()): MissionS
   return state
 }
 
+/**
+ * Server-side approval gate for the model-callable start tool: the user's
+ * latest message in this session must explicitly ask for an auto mission
+ * to be created/started, so the model can never launch one on its own.
+ */
+export function userRequestedAutoStart(text: string): boolean {
+  const t = trLower(text)
+  if (!/\bauto\b|auto-working|otonom/.test(t) && !t.includes("/auto")) return false
+  if (t.includes("/auto")) return true
+  return /\b(oluştur|başlat|kur|aç|çalıştır|kullan|yap)\b/.test(t)
+}
+
 /** Normalize an approach summary so learning matches are stable. */
 export function approachKey(approach: string): string {
   return approach

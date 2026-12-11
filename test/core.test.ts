@@ -17,6 +17,7 @@ import {
   extractTextByRole,
   notifyDedupeKey,
   parseApprovalAnswer,
+  userRequestedAutoStart,
   validateMetricCommand,
   renderStatusCard,
   retryDelayMs,
@@ -184,6 +185,15 @@ test("Turkish uppercase and decimal commas survive directive/approval parsing", 
   assert.equal(dirs[0].domain, "speed")
   assert.equal(parseApprovalAnswer("İPTAL"), "reject")
   assert.equal(parseApprovalAnswer("ONAY"), "approve")
+})
+
+test("userRequestedAutoStart requires explicit auto create/start intent", () => {
+  assert.equal(userRequestedAutoStart("bunun için kendine auto oluştur"), true)
+  assert.equal(userRequestedAutoStart("bu konu için auto başlat"), true)
+  assert.equal(userRequestedAutoStart("/auto kaliteyi artır"), true)
+  assert.equal(userRequestedAutoStart("auto nasıl çalışıyor?"), false)
+  assert.equal(userRequestedAutoStart("bu dosyayı düzelt"), false)
+  assert.equal(userRequestedAutoStart("auto ile ilgili bir sorum var"), false)
 })
 
 test("validateMetricCommand allowlists simple runners and rejects shell tricks", () => {
