@@ -57,8 +57,9 @@ export function validateMetricCommand(cmd: string | null | undefined): { ok: boo
   if (METRIC_DENY.test(unquoted)) return { ok: false, reason: "dangerous command rejected" }
   const stripped = noRedirect.replace(/^(\/usr\/bin\/)?time\s+(-p\s+)?/, "")
   const first = stripped.split(/\s+/)[0] ?? ""
+  const base = first.split("/").pop() ?? ""
   const allowed =
-    /^(npm|pnpm|yarn|bun|node|go|cargo|pytest|python3?|make|grep|wc)$/.test(first) ||
+    /^(npm|pnpm|yarn|bun|node|go|cargo|pytest|python3?|make|grep|wc|uv)$/.test(base) ||
     first.startsWith("./")
   if (!allowed) return { ok: false, reason: `runner not allowlisted: ${first || "(none)"}` }
   return { ok: true, reason: "" }
@@ -338,11 +339,13 @@ export type CandidateVerdict =
 
 /**
  * Decide a finished candidate. Measurable candidates must show a real
- * improvement; unmeasurable ones pass on verify + review alone. A declared
- * metric whose measurement is incomplete — one side null, or both sides
- * null despite a measurement command — is a failed measurement, not a
- * pass. Only a wholly absent metric (null, or no command and no measured
- * values) is unmeasurable.
+ * improvement; unmeasurable ones pass on verify + review alone. A missing
+ * AFTER measurement (baseline existed, then vanished) is a fix: the worker
+ * likely broke the metric. A missing BEFORE measurement means the plugin
+ * never established a baseline (command rejected, or the measured
+ * file/feature did not exist yet) — that must not loop fix→revert on a
+ * worker who cannot change how the plugin measures, so it passes on
+ * verify + review alone.
  */
 export function evaluateCandidate(input: {
   verifyOk: boolean
@@ -352,16 +355,8 @@ export function evaluateCandidate(input: {
   if (!input.verifyOk) return { verdict: "fix", reason: "verification commands failed" }
   if (!input.reviewOk) return { verdict: "fix", reason: "reviewer reported findings" }
   const m = input.metric
-  if (
-    m &&
-    (m.before === null || m.after === null) &&
-    !(m.before === null && m.after === null && m.command === null)
-  ) {
-    if (m.before === null && m.after === null)
-      return { verdict: "fix", reason: `metric ${m.name} measurement missing (${m.before} -> ${m.after})` }
-    if (m.after === null)
-      return { verdict: "fix", reason: `metric ${m.name} after measurement missing (${m.before} -> null)` }
-    return { verdict: "fix", reason: `metric ${m.name} before measurement missing (null -> ${m.after})` }
+  if (m && m.before !== null && m.after === null) {
+    return { verdict: "fix", reason: `metric ${m.name} after measurement missing (${m.before} -> null)` }
   }
   if (m && m.before !== null && m.after !== null) {
     if (m.direction === "lower" && m.after >= m.before)

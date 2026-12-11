@@ -91,6 +91,20 @@ test("evaluateCandidate: present before but missing after is fix, wholly absent 
     metric: { name: "test_seconds", direction: "lower", before: null, after: null, command: null },
   })
   assert.equal(whollyAbsent.verdict, "pass")
+  // No baseline was ever established (before: null) — pass on verify+review
+  // instead of looping fix→revert on a measurement the worker cannot fix.
+  const noBaseline = evaluateCandidate({
+    verifyOk: true,
+    reviewOk: true,
+    metric: { name: "refs", direction: "higher", before: null, after: 17, command: "grep -c x f" },
+  })
+  assert.equal(noBaseline.verdict, "pass")
+  const noBaselineEither = evaluateCandidate({
+    verifyOk: true,
+    reviewOk: true,
+    metric: { name: "refs", direction: "higher", before: null, after: null, command: "grep -c x f" },
+  })
+  assert.equal(noBaselineEither.verdict, "pass")
 })
 
 function cand(over: Partial<Candidate>): Candidate {
@@ -185,6 +199,8 @@ test("validateMetricCommand allowlists simple runners and rejects shell tricks",
   assert.equal(validateMetricCommand("grep -c x docs/RESEARCH.md 2>/dev/null").ok, true)
   assert.equal(validateMetricCommand("grep -c x docs/RESEARCH.md; rm -rf /").ok, false)
   assert.equal(validateMetricCommand("cat .env").ok, false)
+  assert.equal(validateMetricCommand(".venv/bin/python -m pytest tests/test_transcript.py").ok, true)
+  assert.equal(validateMetricCommand("uv run pytest -q").ok, true)
 })
 
 test("renderStatusCard shows directive progress, active candidate and queue at a glance", () => {

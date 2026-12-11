@@ -8,6 +8,7 @@ import {
   evaluateCandidate,
   extractAssistantText,
   extractTextByRole,
+  hasFailedSimilarApproach,
   isStuck,
   latestMetric,
   notifyDedupeKey,
@@ -615,6 +616,9 @@ export default Plugin.define({
       const existingTitles = new Set(state.candidates.map((c) => c.title.toLowerCase().trim()))
       for (const c of parsed) {
         if (existingTitles.has(c.title.toLowerCase().trim())) continue
+        // Never re-queue a failed approach: scan-generated repeats of a
+        // reverted candidate otherwise loop forever (fix → revert → rescan).
+        if (hasFailedSimilarApproach(c, state.learning)) continue
         c.directiveIds = c.directiveIds.filter((id) => state.directives.some((d) => d.id === id))
         if (c.directiveIds.length === 0) {
           const match = state.directives.find((d) => d.domain === c.domain) ?? state.directives[0]
@@ -635,7 +639,9 @@ export default Plugin.define({
         return null
       }
       const r = await runShell(command, directory, 180_000)
-      return r.ok ? lastNumber(r.stdout) : null
+      // Parse stdout even on non-zero exit: grep -c prints 0 and exits 1
+      // when nothing matches, which is a valid baseline of zero.
+      return lastNumber(r.stdout)
     }
 
     async function measureBaselines(candidates: Candidate[]): Promise<void> {
