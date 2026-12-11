@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process"
-import { mkdir, readFile, rename, stat } from "node:fs/promises"
+import { mkdir, readFile, rename, rm, stat } from "node:fs/promises"
 import { dirname, join } from "node:path"
 
 export interface ExecResult {
@@ -88,13 +88,12 @@ export async function diffSince(cwd: string, sha: string | null): Promise<string
  * from worker-created ones, so nothing is ever destroyed — the tree just
  * becomes clean again and anything can be recovered from quarantine.
  */
-export async function revertTo(
+/** Move untracked files not in preserve into .auto-working/reverted-<sha8>/. */
+export async function quarantineUntracked(
   cwd: string,
   sha: string,
   preserveUntracked: string[] = [],
-): Promise<ExecResult> {
-  const reset = await git(cwd, ["reset", "--hard", sha])
-  if (!reset.ok) return reset
+): Promise<void> {
   const preserve = new Set(preserveUntracked)
   const now = await untrackedFiles(cwd)
   const quarantine = join(cwd, ".auto-working", `reverted-${sha.slice(0, 8)}`)
@@ -108,6 +107,35 @@ export async function revertTo(
       // leave the file in place; the next candidate's clean check will surface it
     }
   }
+}
+
+/** Tracked files whose working-tree content differs from sha. */
+export async function changedTrackedFiles(cwd: string, sha: string): Promise<string[]> {
+  const r = await git(cwd, ["diff", "--name-only", sha, "--", "."])
+  if (!r.ok) return []
+  return r.stdout.split("\n").map((l) => l.trim()).filter(Boolean)
+}
+
+/** Restore only the listed files from sha; files absent at sha are removed. */
+export async function restoreFilesFrom(cwd: string, sha: string, files: string[]): Promise<void> {
+  for (const file of files) {
+    const exists = (await git(cwd, ["cat-file", "-e", `${sha}:${file}`])).ok
+    if (exists) {
+      await git(cwd, ["checkout", sha, "--", file])
+    } else {
+      await rm(join(cwd, file), { force: true }).catch(() => {})
+    }
+  }
+}
+
+export async function revertTo(
+  cwd: string,
+  sha: string,
+  preserveUntracked: string[] = [],
+): Promise<ExecResult> {
+  const reset = await git(cwd, ["reset", "--hard", sha])
+  if (!reset.ok) return reset
+  await quarantineUntracked(cwd, sha, preserveUntracked)
   return { ok: true, stdout: "", stderr: "", code: 0 }
 }
 

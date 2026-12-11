@@ -135,6 +135,8 @@ function cand(over: Partial<Candidate>): Candidate {
     fixAttempts: 0,
     untrackedAtStart: [],
     endSHA: null,
+    dirtyStart: false,
+    trackedModifiedAtStart: [],
     metric: null,
     startSHA: null,
     note: "",

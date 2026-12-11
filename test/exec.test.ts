@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm, writeFile, access } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { diffSince, revertTo, untrackedFiles } from "../src/exec.ts"
+import { changedTrackedFiles, diffSince, restoreFilesFrom, revertTo, untrackedFiles } from "../src/exec.ts"
 
 const run = promisify(execFile)
 
@@ -47,6 +47,25 @@ test("diffSince does not read oversized untracked files into memory", async () =
     const diff = await diffSince(dir, await head(dir))
     assert.match(diff, /too large/)
     assert.doesNotMatch(diff, /xxxx/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("restoreFilesFrom only restores listed files, preserving user edits elsewhere", async () => {
+  const dir = await makeRepo()
+  try {
+    const sha = await head(dir)
+    await writeFile(join(dir, "a.txt"), "worker change\n")
+    await writeFile(join(dir, "user.txt"), "user work\n")
+    await run("git", ["add", "user.txt"], { cwd: dir })
+    await run("git", ["commit", "-qm", "user file"], { cwd: dir })
+    await writeFile(join(dir, "user.txt"), "user edit unstaged\n")
+    const changed = await changedTrackedFiles(dir, sha)
+    assert.ok(changed.includes("a.txt"))
+    await restoreFilesFrom(dir, sha, ["a.txt"])
+    assert.equal(await readFile(join(dir, "a.txt"), "utf8"), "v1\n")
+    assert.equal(await readFile(join(dir, "user.txt"), "utf8"), "user edit unstaged\n")
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

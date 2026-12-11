@@ -97,6 +97,10 @@ export interface Candidate {
   untrackedAtStart: string[]
   /** HEAD right after the worker turn; revert only if HEAD has not moved since. */
   endSHA: string | null
+  /** Candidate started on a dirty tree by explicit user resume consent. */
+  dirtyStart: boolean
+  /** Tracked files already modified at candidate start; revert must not touch them. */
+  trackedModifiedAtStart: string[]
   note: string
 }
 
@@ -642,6 +646,8 @@ export function parseCandidates(text: string): Candidate[] {
       fixAttempts: 0,
       untrackedAtStart: [],
       endSHA: null,
+      dirtyStart: false,
+      trackedModifiedAtStart: [],
       metric: parseMetric(o.metric),
       startSHA: null,
       note: typeof o.note === "string" ? o.note : "",

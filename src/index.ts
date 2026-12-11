@@ -34,12 +34,15 @@ import {
   type MissionState,
 } from "./core.ts"
 import {
+  changedTrackedFiles,
   commitAll,
   diffSince,
   git,
   headSHA,
   isGitRepo,
   lastNumber,
+  quarantineUntracked,
+  restoreFilesFrom,
   revertTo,
   runShell,
   untrackedFiles,
@@ -133,6 +136,7 @@ export default Plugin.define({
     let recentErrors: string[] = []
     let autoResume = false
     let resumeFromVerifyCandidateID: string | null = null
+    let allowDirtyStart = false
     let loadPromise: Promise<void> | null = null
 
     function snapshot(compact = false) {
@@ -875,6 +879,15 @@ export default Plugin.define({
       if (!candidate.startSHA) return true
       const nowHead = await headSHA(directory).catch(() => null)
       if (candidate.endSHA && nowHead && nowHead !== candidate.endSHA) return false
+      if (candidate.dirtyStart) {
+        // Started on a dirty tree by explicit resume consent: restore only
+        // the files the worker changed, never the user's pre-existing edits.
+        const changed = await changedTrackedFiles(directory, candidate.startSHA)
+        const preserved = new Set(candidate.trackedModifiedAtStart ?? [])
+        await restoreFilesFrom(directory, candidate.startSHA, changed.filter((f) => !preserved.has(f)))
+        await quarantineUntracked(directory, candidate.startSHA, candidate.untrackedAtStart ?? [])
+        return true
+      }
       await revertTo(directory, candidate.startSHA, candidate.untrackedAtStart ?? [])
       return true
     }
@@ -963,15 +976,28 @@ export default Plugin.define({
       const inRepo = await isGitRepo(directory)
       if (inRepo && !resumedCandidate) {
         const tree = await workingTreeStatus(directory)
-        if (treeDirtyIgnoringMissionFiles(tree)) {
-          state.status = "blocked"
-          state.blockedReason = "Çalışma ağacı kirli; aday temiz ağaç gerektirir."
-          await persist()
-          await notify(
-            "Çalışma ağacı kirli olduğu için aday başlatılamadı. Değişikliklerini düzenleyip /auto resume ile devam edebilirsin.",
-          )
-          return false
+        const dirtyLines = tree
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((l) => l.length > 0 && !isMissionFileLine(l))
+        if (dirtyLines.length > 0) {
+          if (!allowDirtyStart) {
+            state.status = "blocked"
+            state.blockedReason = "Çalışma ağacı kirli; aday temiz ağaç gerektirir."
+            await persist()
+            await notify(
+              "Çalışma ağacı kirli olduğu için aday başlatılamadı. Değişikliklerini düzenleyip /auto resume ile devam edebilirsin.",
+            )
+            return false
+          }
+          // Explicit resume consent: start on the dirty tree, recording the
+          // pre-existing tracked edits so revert never touches them.
+          candidate.dirtyStart = true
+          candidate.trackedModifiedAtStart = dirtyLines
+            .filter((l) => !l.startsWith("??"))
+            .map((l) => (l.slice(3).trim().split(" -> ").pop() ?? l.slice(3).trim()))
         }
+        allowDirtyStart = false
         candidate.startSHA = await headSHA(directory)
         candidate.untrackedAtStart = await untrackedFiles(directory).catch(() => [])
       }
@@ -1278,6 +1304,9 @@ export default Plugin.define({
       }
       if (sub("resume")) {
         stopRequested = false
+        // Explicit user resume = consent to start on the current (possibly
+        // dirty) tree; revert stays limited to worker-touched files.
+        allowDirtyStart = true
         for (const c of state.candidates) if (c.status === "running") c.status = "queued"
         state.currentCandidateID = null
         if (state.directives.length === 0) {
@@ -1310,6 +1339,7 @@ export default Plugin.define({
         if (["awaiting_directive", "blocked"].includes(state.status) && !stopRequested) {
           state.status = "running"
           state.blockedReason = null
+          allowDirtyStart = true
           await persist()
           launchLoop()
         }
@@ -1326,6 +1356,7 @@ export default Plugin.define({
         if (wasBlocked) {
           state.status = "running"
           state.blockedReason = null
+          allowDirtyStart = true
         }
         await persist()
         await notify(`Direktif eklendi: ${added.map((d) => d.text).join(", ")}`)
