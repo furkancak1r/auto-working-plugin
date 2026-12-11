@@ -677,10 +677,14 @@ export default Plugin.define({
         .slice(-20)
         .map((e) => `- ${e.approach}: ${e.reason}`)
         .join("\n")
-      const existing = state.candidates
+      const queuedTitles = state.candidates
+        .filter((c) => c.status === "queued")
+        .map((c) => `- ${c.title} (queued)`)
+      const recentTitles = state.candidates
+        .filter((c) => c.status !== "queued")
         .slice(-30)
         .map((c) => `- ${c.title} (${c.status})`)
-        .join("\n")
+      const existing = [...queuedTitles, ...recentTitles].join("\n")
       return [
         `You are planning improvement candidates for the repository at ${directory}.`,
         mode === "initial"
@@ -704,7 +708,14 @@ export default Plugin.define({
 
     function adoptCandidates(parsed: Candidate[]): number {
       let added = 0
-      const existingTitles = new Set(state.candidates.map((c) => c.title.toLowerCase().trim()))
+      // Dedupe only against live/finished work: a reverted title may be
+      // re-proposed and re-executed (metrics were the usual failure cause,
+      // and those are fixed now); blocking it forever starves the queue.
+      const existingTitles = new Set(
+        state.candidates
+          .filter((c) => c.status !== "reverted" && c.status !== "failed")
+          .map((c) => c.title.toLowerCase().trim()),
+      )
       for (const c of parsed) {
         if (existingTitles.has(c.title.toLowerCase().trim())) continue
         c.directiveIds = c.directiveIds.filter((id) => state.directives.some((d) => d.id === id))
@@ -1015,7 +1026,10 @@ export default Plugin.define({
         void workerText
         const ranWorker = !skipWorkerOnce
         skipWorkerOnce = false
-        if (ranWorker && inRepo) {
+        if (ranWorker && inRepo && !candidate.endSHA) {
+          // Capture once: later fix rounds must not absorb commits made
+          // outside the candidate (e.g. the user's own work in this chat
+          // between turns) into the revert baseline.
           const h = await headSHA(directory)
           if (h) candidate.endSHA = h
         }
