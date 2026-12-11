@@ -29,6 +29,9 @@ test("gui is chat-first: composer pill + slash command, no side panel", () => {
   assert.match(source, /Tıkandı: \$\{String\(s\.blockedReason\)/)
   assert.match(source, /İptal et \(temizle\)/)
   assert.match(source, /clearSession/)
+  // clearSession must be location-routed like getSnapshot, or it clears
+  // the server-default location's runner instead of this session's mission.
+  assert.match(source, /clearSession\([\s\S]*?location: \{ directory: input\.session\.directory \}/)
   assert.match(source, /input\?\.session\?\.id !== s\.approvalSessionID/)
   assert.match(source, /Tıkandı:/)
   assert.doesNotMatch(source, /auto · bekliyor/)

@@ -211,7 +211,14 @@ exports.default = {
               icon: 'circle-x',
               run: async () => {
                 try {
-                  await ctx.client.rpc(AUTOWORKING_RPC).clearSession({ sessionID });
+                  await ctx.client
+                    .rpc(AUTOWORKING_RPC)
+                    .clearSession(
+                      { sessionID },
+                      input?.session?.directory
+                        ? { location: { directory: input.session.directory } }
+                        : undefined,
+                    );
                 } catch { /* best effort */ }
                 await pollPill();
               },
