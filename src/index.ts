@@ -10,6 +10,7 @@ import {
   extractAssistantText,
   extractTextByRole,
   extractTurnText,
+  hasExternalUserMessage,
   isQuestionLike,
   isStuck,
   latestMetric,
@@ -123,6 +124,7 @@ export default Plugin.define({
     let approvalSessionID: string | null = sessionID
     let lastStatusCard: string | null = null
     let currentChildID: string | null = null
+    let currentChildInPlace = false
     const childSessionIDs = new Set<string>()
     let pendingForm: { api: FormApiLike; sessionID: string; formID: string } | null = null
     let recentErrors: string[] = []
@@ -351,7 +353,11 @@ export default Plugin.define({
       }
     }
 
-    async function notify(text: string): Promise<void> {
+    async function notify(text: string, announce = false): Promise<void> {
+      // Routine progress is card-only: a synthetic message starts a full
+      // model turn in the approval session (phantom "Working" with no real
+      // progress). Only questions that need the human announce in chat.
+      if (!announce) return
       if (!approvalSessionID) return
       // Reload can briefly run two instances; suppress identical repeats
       // within 30s. One ledger key per session (no unbounded key growth).
@@ -447,6 +453,7 @@ export default Plugin.define({
             mode === "approval"
               ? "Onay formu açıldı. Form görünmezse sohbete 'onay' yazman yeterli."
               : "Soru soruldu. Form görünmezse cevabını sohbete yazabilirsin.",
+            true,
           )
           // Settle via reply first (cancel alone left orphan pending forms
           // on some hosts); fall back to cancel.
@@ -501,7 +508,7 @@ export default Plugin.define({
 
       const beforeMessages = await sessionMessages(sessionID)
       const baselineCount = beforeMessages.length
-      await notify(question)
+      await notify(question, true)
       let remindedFor = ""
       while (!stopRequested) {
         const messages = await sessionMessages(sessionID)
@@ -513,7 +520,7 @@ export default Plugin.define({
           if (parsed === "reject") return "iptal"
           if (text !== remindedFor) {
             remindedFor = text
-            await notify("Onay için 'onay', durdurmak için 'iptal' yazman yeterli.")
+            await notify("Onay için 'onay', durdurmak için 'iptal' yazman yeterli.", true)
           }
         }
         await delay(1500)
@@ -565,6 +572,7 @@ export default Plugin.define({
         if (!childID) return ""
       }
       currentChildID = childID
+      currentChildInPlace = inPlace
       childSessionIDs.add(childID)
       childOwner.set(childID, sessionID)
       try {
@@ -576,7 +584,13 @@ export default Plugin.define({
               ? promptText
               : `Continue the same task. Previous attempt failed (${lastError ?? "empty response"}). Complete it and reply exactly as originally requested.`
           ownPrompts.push(attemptPrompt)
-          await ctx.session.prompt({ sessionID: childID as never, text: attemptPrompt })
+          await ctx.session.prompt({
+            sessionID: childID as never,
+            text: attemptPrompt,
+            // In the user's own chat a queued prompt runs as its own turn
+            // after theirs, instead of steering into (and mangling) it.
+            ...(inPlace ? { delivery: "queue" as const } : {}),
+          })
           await ctx.session.wait({ sessionID: childID as never })
           await delay(300)
           const messagesAll = await sessionMessages(childID)
@@ -598,6 +612,12 @@ export default Plugin.define({
             ? extractTurnText(sliced, new Set(ownPrompts))
             : extractAssistantText(sliced)
           if (text) return text
+          if (inPlace && hasExternalUserMessage(sliced, new Set(ownPrompts))) {
+            // The user steered this chat mid-turn; do not spam retries into
+            // their conversation — surface as a blocked mission instead.
+            lastError = "kullanıcı araya girdi (steer); worker turu bölündü"
+            break
+          }
           const errObj = findChildError(sliced)
           lastError = errObj?.message ?? "empty response"
           if (stopRequested || attempt === maxChildAttempts) break
@@ -612,6 +632,7 @@ export default Plugin.define({
         throw new Error(lastError ?? "child session failed")
       } finally {
         currentChildID = null
+        currentChildInPlace = false
         childSessionIDs.delete(childID)
         childOwner.delete(childID)
         if (!inPlace) {
@@ -1403,7 +1424,11 @@ export default Plugin.define({
             // a hard kill simply loses the marker and falls back to resume-ask
           }
         }
-        if (currentChildID) {
+        // Never interrupt the approval session on reload: an in-place
+        // worker turn there may contain the user's own steered messages,
+        // and killing it can make those messages vanish. The turn finishes
+        // naturally; the new instance resumes from verification.
+        if (currentChildID && !currentChildInPlace) {
           try {
             await ctx.session.interrupt({ sessionID: currentChildID as never, resume: false })
           } catch {

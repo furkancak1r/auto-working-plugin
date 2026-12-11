@@ -667,6 +667,18 @@ export function extractAssistantText(messages: unknown[]): string {
   return extractTextByRole(messages, "assistant")
 }
 
+/** True when a real user message (not one of our own prompts) appears in the slice. */
+export function hasExternalUserMessage(
+  messages: unknown[],
+  ownPromptTexts: ReadonlySet<string>,
+): boolean {
+  for (const m of messages) {
+    const text = extractTextByRole([m], "user").trim()
+    if (text && !ownPromptTexts.has(text)) return true
+  }
+  return false
+}
+
 /**
  * Assistant text belonging to our own prompt(s) in an in-place session.
  * If the user steered/redirected mid-turn (a user message that is not one

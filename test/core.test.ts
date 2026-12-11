@@ -16,6 +16,7 @@ import {
   extractAssistantText,
   extractTextByRole,
   extractTurnText,
+  hasExternalUserMessage,
   notifyDedupeKey,
   parseApprovalAnswer,
   userRequestedAutoStart,
@@ -226,6 +227,19 @@ test("compactCandidates keeps recent + queued/running, drops old finished", () =
   assert.ok(compact.some((c) => c.id === "c90"), "running candidate kept")
   assert.ok(!compact.some((c) => c.id === "c0"), "old done candidate dropped")
   assert.ok(compact.length <= 82)
+})
+
+test("hasExternalUserMessage detects user steers, ignores own prompts", () => {
+  const own = new Set(["görevi yap"])
+  assert.equal(
+    hasExternalUserMessage([{ type: "user", payload: { text: "görevi yap" } }], own),
+    false,
+  )
+  assert.equal(
+    hasExternalUserMessage([{ type: "user", payload: { text: "dur başka iş yap" } }], own),
+    true,
+  )
+  assert.equal(hasExternalUserMessage([], own), false)
 })
 
 test("userRequestedAutoStart requires explicit auto create/start intent", () => {
