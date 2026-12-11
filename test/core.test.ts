@@ -45,6 +45,12 @@ test("permission policy: edit/test/commit free, push/deploy/rm/sudo/secret denie
   assert.equal(decidePermission({ action: "shell", resources: ["sudo systemctl restart x"] }).effect, "deny")
   assert.equal(decidePermission({ action: "edit", resources: ["/repo/.env"] }).effect, "deny")
   assert.equal(decidePermission({ action: "shell", resources: ["curl https://example.com"] }).effect, "ask")
+  // Common read-only/dev shell commands are free; chained ones still ask.
+  assert.equal(decidePermission({ action: "shell", resources: ["ls -la src"] }).effect, "allow")
+  assert.equal(decidePermission({ action: "shell", resources: ["grep -rn foo src"] }).effect, "allow")
+  assert.equal(decidePermission({ action: "shell", resources: ["uv run pytest -q"] }).effect, "allow")
+  assert.equal(decidePermission({ action: "shell", resources: ["ls; curl https://example.com"] }).effect, "ask")
+  assert.equal(decidePermission({ action: "shell", resources: ["npm test && curl https://example.com"] }).effect, "ask")
 })
 
 test("permission policy: deny patterns catch uppercase variants", () => {

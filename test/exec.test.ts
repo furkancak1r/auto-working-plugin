@@ -40,6 +40,18 @@ test("diffSince includes untracked new files for the reviewer", async () => {
   }
 })
 
+test("diffSince does not read oversized untracked files into memory", async () => {
+  const dir = await makeRepo()
+  try {
+    await writeFile(join(dir, "big.txt"), "x".repeat(1_100_000))
+    const diff = await diffSince(dir, await head(dir))
+    assert.match(diff, /too large/)
+    assert.doesNotMatch(diff, /xxxx/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test("revertTo restores tracked files and only removes candidate-created untracked files", async () => {
   const dir = await makeRepo()
   try {

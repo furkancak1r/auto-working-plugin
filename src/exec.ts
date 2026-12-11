@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process"
-import { mkdir, readFile, rename } from "node:fs/promises"
+import { mkdir, readFile, rename, stat } from "node:fs/promises"
 import { dirname, join } from "node:path"
 
 export interface ExecResult {
@@ -67,6 +67,11 @@ export async function diffSince(cwd: string, sha: string | null): Promise<string
   const untracked = await untrackedFiles(cwd)
   for (const file of untracked.slice(0, 20)) {
     try {
+      const size = (await stat(join(cwd, file))).size
+      if (size > 1_000_000) {
+        parts.push(`\n--- untracked: ${file} (too large: ${size} bytes) ---`)
+        continue
+      }
       const content = await readFile(join(cwd, file), "utf8")
       parts.push(`\n--- untracked: ${file} ---\n${content.slice(0, 20_000)}`)
     } catch {

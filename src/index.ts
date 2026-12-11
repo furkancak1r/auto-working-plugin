@@ -536,12 +536,24 @@ export default Plugin.define({
               ? promptText
               : `${promptText}\n\nPrevious attempt failed (${lastError ?? "empty response"}). Try again and complete the task.`
           ownPrompts.push(attemptPrompt)
-          const baseline = inPlace ? (await sessionMessages(childID)).length : 0
           await ctx.session.prompt({ sessionID: childID as never, text: attemptPrompt })
           await ctx.session.wait({ sessionID: childID as never })
           await delay(300)
-          const messages = await sessionMessages(childID)
-          const sliced = inPlace ? messages.slice(baseline) : messages
+          const messagesAll = await sessionMessages(childID)
+          // Locate our prompt by text instead of a numeric baseline: context
+          // compaction during a long turn can shrink/replace the message
+          // list, which would invalidate an index-based slice.
+          let sliced = messagesAll
+          if (inPlace) {
+            let startIdx = 0
+            for (let i = messagesAll.length - 1; i >= 0; i -= 1) {
+              if (extractTextByRole([messagesAll[i]], "user").trim() === attemptPrompt.trim()) {
+                startIdx = i
+                break
+              }
+            }
+            sliced = messagesAll.slice(startIdx)
+          }
           const text = inPlace
             ? extractTurnText(sliced, new Set(ownPrompts))
             : extractAssistantText(sliced)
@@ -895,6 +907,7 @@ export default Plugin.define({
         )
         void workerText
         skipWorkerOnce = false
+        if (stopRequested) return false
 
         const verifyLines: string[] = []
         let verifyOk = true
@@ -929,6 +942,7 @@ export default Plugin.define({
         )
         const head = reviewText.slice(0, 400).toLowerCase()
         const reviewOk = head.includes("approve") && !head.includes("findings")
+        if (stopRequested) return false
         await notify(`Reviewer tur ${state.iteration}: ${reviewOk ? "APPROVE" : "FINDINGS"}`)
 
         const verdict = evaluateCandidate({ verifyOk, reviewOk, metric: candidate.metric })
@@ -1059,6 +1073,17 @@ export default Plugin.define({
       return lines.join("\n")
     }
 
+    /** Start a fresh mission (bypasses /auto subcommand parsing). */
+    async function startMission(text: string): Promise<void> {
+      stopRequested = false
+      state = createMission(text || "repoyu ölçülebilir şekilde sürekli iyileştir")
+      state.approvalSessionID = sessionID
+      state.verifyCommands = []
+      await persist()
+      await notify("Mission planlanıyor; adaylar çıkarılınca onay isteyeceğim.")
+      launchLoop()
+    }
+
     async function handleCommand(sessionID: string, rawText: string): Promise<void> {
       approvalSessionID = sessionID
       state.approvalSessionID = sessionID
@@ -1128,8 +1153,9 @@ export default Plugin.define({
         }
         await persist()
         await notify(`Yeni direktif kuyruğa eklendi: ${added.map((d) => d.text).join(", ") || "(boş)"}`)
-        if (state.status === "awaiting_directive" && !stopRequested) {
+        if (["awaiting_directive", "blocked"].includes(state.status) && !stopRequested) {
           state.status = "running"
+          state.blockedReason = null
           await persist()
           launchLoop()
         }
@@ -1142,18 +1168,18 @@ export default Plugin.define({
         for (const d of added) {
           if (!state.directives.some((x) => x.text === d.text)) state.directives.push(d)
         }
+        const wasBlocked = state.status === "blocked"
+        if (wasBlocked) {
+          state.status = "running"
+          state.blockedReason = null
+        }
         await persist()
         await notify(`Direktif eklendi: ${added.map((d) => d.text).join(", ")}`)
+        if (wasBlocked && !stopRequested) launchLoop()
         return
       }
 
-      stopRequested = false
-      state = createMission(text || "repoyu ölçülebilir şekilde sürekli iyileştir")
-      state.approvalSessionID = sessionID
-      state.verifyCommands = []
-      await persist()
-      await notify("Mission planlanıyor; adaylar çıkarılınca onay isteyeceğim.")
-      launchLoop()
+      await startMission(text)
     }
 
     async function ensureLoaded(): Promise<void> {
@@ -1186,6 +1212,7 @@ export default Plugin.define({
       sessionID,
       ensureLoaded,
       handleCommand,
+      startMission,
       snapshot,
       get state() {
         return state
@@ -1395,7 +1422,13 @@ export default Plugin.define({
           const rawDirectives = (input as { directives?: unknown } | undefined)?.directives
           const directives =
             typeof rawDirectives === "string" && rawDirectives.trim() ? rawDirectives.trim() : lastUserText
-          await runner.handleCommand(sid, directives)
+          await runner.startMission(directives)
+          const startedStatus = runner.state.status
+          if (!["planning", "awaiting_approval", "running"].includes(startedStatus)) {
+            return {
+              content: `auto-working başlatılamadı (durum: ${startedStatus}). Kullanıcıya durumu bildir.`,
+            }
+          }
           return {
             content: `auto-working başlatıldı: ${directives}. Plan hazırlanıyor; onay bu sohbette sorulacak, turlar burada görünecek.`,
           }

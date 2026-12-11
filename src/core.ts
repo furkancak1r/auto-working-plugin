@@ -432,6 +432,10 @@ const ALLOW_SHELL: RegExp[] = [
   /\b(npm|pnpm|yarn|bun)\s+(test|run\s+(lint|test|check|typecheck|build))\b/,
   /\b(go\s+test|cargo\s+(test|check|build)|pytest|python3?\s+-m\s+pytest|make\s+(test|check|lint|build))\b/,
   /\b(tsc|eslint|prettier|biome|ruff|golangci-lint)\b/,
+  /\b(ls|cat|head|tail|grep|rg|find|wc|pwd|stat|file|echo)\b/,
+  /\buv\s+run\b/,
+  /\bnode\s+[\w./-]+\.(mjs|cjs|js|ts)\b/,
+  /\bpython3?\s+[\w./-]+\.py\b/,
 ]
 
 /**
@@ -458,7 +462,13 @@ export function decidePermission(input: {
   }
 
   if (action === "shell" || action === "bash" || action === "external_directory") {
-    if (ALLOW_SHELL.some((re) => re.test(text))) {
+    // Allowlist matches are substring-based, so a chained command could
+    // smuggle a second command past them. Only auto-allow single simple
+    // invocations (quoted literals and a trailing 2>/dev/null aside);
+    // anything chained still asks a human.
+    const unquoted = text.replace(/'[^']*'/g, "''").replace(/\s*2>\/dev\/null\s*$/, "")
+    const chained = /[;&|><`$]/.test(unquoted) || unquoted.includes("$(")
+    if (!chained && ALLOW_SHELL.some((re) => re.test(text))) {
       return { effect: "allow", reason: "test/lint/build/git-read commands are free" }
     }
     return { effect: "ask", reason: "unclassified shell command needs human approval" }
