@@ -9,6 +9,7 @@ import {
   extractAssistantText,
   extractTextByRole,
   extractTurnText,
+  isQuestionLike,
   isStuck,
   latestMetric,
   notifyDedupeKey,
@@ -715,7 +716,7 @@ export default Plugin.define({
         await persist()
         return
       }
-      if (!/tekrar|retry|yeniden/i.test(answer)) {
+      if (!/tekrar|retry|yeniden/i.test(answer) && !isQuestionLike(answer)) {
         for (const d of parseDirectives(answer)) {
           if (!state.directives.some((x) => x.text === d.text)) state.directives.push(d)
         }
@@ -788,7 +789,9 @@ export default Plugin.define({
         if (!r.ok) {
           candidate.status = "failed"
           candidate.note = `commit failed: ${(r.stderr || r.stdout).trim().slice(0, 300)}`
-          await revertTo(directory, candidate.startSHA, candidate.untrackedAtStart ?? [])
+          if (!(await safeRevert(candidate))) {
+            candidate.note += " (HEAD ilerlediği için geri alma atlandı)"
+          }
           state.learning.push({
             candidateID: candidate.id,
             approach: candidate.approach,
@@ -803,8 +806,33 @@ export default Plugin.define({
       return true
     }
 
+    /**
+     * Revert only if HEAD is still where the worker left it. Commits made
+     * outside the candidate (e.g. the user's own work in the same session
+     * between worker turns) must never be wiped by a reset.
+     */
+    async function safeRevert(candidate: Candidate): Promise<boolean> {
+      if (!candidate.startSHA) return true
+      const nowHead = await headSHA(directory).catch(() => null)
+      if (candidate.endSHA && nowHead && nowHead !== candidate.endSHA) return false
+      await revertTo(directory, candidate.startSHA, candidate.untrackedAtStart ?? [])
+      return true
+    }
+
     async function revertCandidate(candidate: Candidate, reason: string): Promise<void> {
-      if (candidate.startSHA) await revertTo(directory, candidate.startSHA, candidate.untrackedAtStart ?? [])
+      if (candidate.startSHA && !(await safeRevert(candidate))) {
+        candidate.status = "failed"
+        candidate.note = `HEAD aday dışında ilerledi; otomatik geri alma atlandı: ${reason}`
+        state.learning.push({
+          candidateID: candidate.id,
+          approach: candidate.approach,
+          outcome: "failure",
+          reason: candidate.note,
+          ts: Date.now(),
+        })
+        await persist()
+        return
+      }
       candidate.status = "reverted"
       candidate.note = reason
       state.learning.push({
@@ -846,8 +874,10 @@ export default Plugin.define({
             await persist()
             return false
           }
-          for (const d of parseDirectives(answer)) {
-            if (!state.directives.some((x) => x.text === d.text)) state.directives.push(d)
+          if (!isQuestionLike(answer)) {
+            for (const d of parseDirectives(answer)) {
+              if (!state.directives.some((x) => x.text === d.text)) state.directives.push(d)
+            }
           }
           state.status = "running"
           state.blockedReason = null
@@ -931,7 +961,12 @@ export default Plugin.define({
           { inPlace: true },
         )
         void workerText
+        const ranWorker = !skipWorkerOnce
         skipWorkerOnce = false
+        if (ranWorker && inRepo) {
+          const h = await headSHA(directory)
+          if (h) candidate.endSHA = h
+        }
         if (stopRequested) return false
 
         const verifyLines: string[] = []
@@ -1319,6 +1354,18 @@ export default Plugin.define({
           // best effort
         }
       },
+      healIfStuck: async () => {
+        if (
+          state.status === "blocked" &&
+          state.blockedReason?.includes("yeni aday bulunamadı") &&
+          rankQueue(state).length > 0
+        ) {
+          state.status = "running"
+          state.blockedReason = null
+          await persist()
+          launchLoop()
+        }
+      },
       cleanup: async () => {
         stopRequested = true
         state.cleanShutdownAt = Date.now()
@@ -1362,8 +1409,12 @@ export default Plugin.define({
      */
     async function peekRunner(sessionID: string) {
       const existing = runners.get(sessionID)
-      if (existing) return existing
+      if (existing) {
+        await existing.healIfStuck()
+        return existing
+      }
       const runner = await getRunner(sessionID)
+      await runner.healIfStuck()
       const st = runner.state
       const pristine =
         st.status === "idle" && st.directives.length === 0 && st.candidates.length === 0 && st.iteration === 0

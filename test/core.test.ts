@@ -19,6 +19,7 @@ import {
   notifyDedupeKey,
   parseApprovalAnswer,
   userRequestedAutoStart,
+  isQuestionLike,
   validateMetricCommand,
   renderStatusCard,
   retryDelayMs,
@@ -128,6 +129,7 @@ function cand(over: Partial<Candidate>): Candidate {
     status: "queued",
     fixAttempts: 0,
     untrackedAtStart: [],
+    endSHA: null,
     metric: null,
     startSHA: null,
     note: "",
@@ -207,6 +209,11 @@ test("extractTurnText ignores assistant replies to external user steers", () => 
     { type: "assistant", content: [{ type: "text", text: "başka şeyi yaptım" }] },
   ]
   assert.equal(extractTurnText(steered, own), "")
+})
+
+test("isQuestionLike flags chat questions mistaken for directives", () => {
+  assert.equal(isQuestionLike("repo pathini ver bana?"), true)
+  assert.equal(isQuestionLike("kaliteyi artır"), false)
 })
 
 test("userRequestedAutoStart requires explicit auto create/start intent", () => {

@@ -95,6 +95,8 @@ export interface Candidate {
   startSHA: string | null
   /** Untracked files present at candidate start; revert must preserve them. */
   untrackedAtStart: string[]
+  /** HEAD right after the worker turn; revert only if HEAD has not moved since. */
+  endSHA: string | null
   note: string
 }
 
@@ -270,6 +272,11 @@ export function userRequestedAutoStart(text: string): boolean {
   if (!/\bauto\b|auto-working|otonom/.test(t) && !t.includes("/auto")) return false
   if (t.includes("/auto")) return true
   return /\b(oluştur|başlat|kur|aç|çalıştır|kullan|yap)\b/.test(t)
+}
+
+/** A chat question captured as a directive can never produce a candidate. */
+export function isQuestionLike(text: string): boolean {
+  return text.trim().endsWith("?")
 }
 
 /** Normalize an approach summary so learning matches are stable. */
@@ -572,6 +579,7 @@ export function parseCandidates(text: string): Candidate[] {
       status: "queued",
       fixAttempts: 0,
       untrackedAtStart: [],
+      endSHA: null,
       metric: parseMetric(o.metric),
       startSHA: null,
       note: typeof o.note === "string" ? o.note : "",
