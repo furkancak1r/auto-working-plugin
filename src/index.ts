@@ -8,7 +8,6 @@ import {
   evaluateCandidate,
   extractAssistantText,
   extractTextByRole,
-  hasFailedSimilarApproach,
   isStuck,
   latestMetric,
   notifyDedupeKey,
@@ -616,9 +615,6 @@ export default Plugin.define({
       const existingTitles = new Set(state.candidates.map((c) => c.title.toLowerCase().trim()))
       for (const c of parsed) {
         if (existingTitles.has(c.title.toLowerCase().trim())) continue
-        // Never re-queue a failed approach: scan-generated repeats of a
-        // reverted candidate otherwise loop forever (fix → revert → rescan).
-        if (hasFailedSimilarApproach(c, state.learning)) continue
         c.directiveIds = c.directiveIds.filter((id) => state.directives.some((d) => d.id === id))
         if (c.directiveIds.length === 0) {
           const match = state.directives.find((d) => d.domain === c.domain) ?? state.directives[0]
@@ -967,6 +963,19 @@ export default Plugin.define({
     async function runLoop(): Promise<void> {
       for (;;) {
         if (stopRequested || state.status === "stopped") return
+        // Self-heal: "no candidate found" while the queue is non-empty is
+        // an inconsistent state (e.g. scan results adopted after the block
+        // was recorded by a previous instance) — just keep working.
+        if (
+          state.status === "blocked" &&
+          state.blockedReason?.includes("yeni aday bulunamadı") &&
+          rankQueue(state).length > 0
+        ) {
+          state.status = "running"
+          state.blockedReason = null
+          await persist()
+          continue
+        }
         if (state.status === "planning") {
           await planningPhase()
           continue

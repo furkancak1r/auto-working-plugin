@@ -218,7 +218,11 @@ exports.default = {
             });
             const shortReason = (r) => {
               if (!r) return '';
-              const first = String(r).split(/[;—]/)[0].trim();
+              const text = String(r);
+              if (text.includes('yeni aday bulunamadı')) return 'yeni aday yok';
+              if (text.includes('Çalışma ağacı kirli')) return 'çalışma ağacı kirli';
+              if (text.includes('Servis yeniden başladı')) return 'servis yeniden başladı';
+              const first = text.split(/[;—]/)[0].trim();
               return first.length > 38 ? `${first.slice(0, 37)}…` : first;
             };
             const label =
