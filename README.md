@@ -71,9 +71,10 @@ npm paketi yayınlandıktan sonra aynı plugin tek satırla da kurulabilir:
 
 - Durum: plugin storage + yedek olarak `<repo>/.auto-working/state.json` (`.git/info/exclude` ile yerelde dışlanır, ağaç kirlenmez).
 - İnsan-okur aynası: `<repo>/AUTO_MISSION.md`.
-- Servis restart sonrası yarıda kalan mission `blocked` olur; `/auto resume` sorulur.
-- Plugin **reload**'unda (kod değişikliği) loop otomatik kaldığı yerden sürer:
-  çalışan aday verify aşamasından devam eder, onay formu tazelenir.
+- Servis restartı ve plugin **reload**'unda aktif mission kendiliğinden kaldığı
+  yerden sürer: çalışan aday verify aşamasından devam eder, onay formu tazelenir.
+  Durdurulmuş (`stopped`) ve nedeni olan blocked mission'lar (kirli ağaç vb.)
+  kendiliğinden başlamaz.
 
 ## Bilinen sınırlar (MVP)
 

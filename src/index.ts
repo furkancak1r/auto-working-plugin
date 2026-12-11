@@ -242,14 +242,22 @@ export default Plugin.define({
           approvalSessionID = sessionID
           state.approvalSessionID = sessionID
           const wasActive = ["planning", "awaiting_approval", "running"].includes(state.status)
-          const freshShutdown =
-            state.cleanShutdownAt !== null && Date.now() - state.cleanShutdownAt < 60_000
+          // Missions blocked by the old restart-ask behavior also self-resume.
+          const restartBlocked =
+            state.status === "blocked" && !!state.blockedReason?.includes("Servis yeniden başladı")
           state.cleanShutdownAt = null
-          if (wasActive && freshShutdown) {
-            // Plugin reload (not a service restart): continue the loop. A
-            // running candidate resumes at verification, keeping the
-            // worker's already-applied changes in the tree.
+          if (wasActive || restartBlocked) {
+            // Active missions restart themselves after plugin reloads AND
+            // service restarts (user directive). A running candidate resumes
+            // at verification, keeping the worker's already-applied changes
+            // in the tree. Explicitly stopped missions and missions blocked
+            // for a cause (dirty tree, planner failure) are untouched.
             autoResume = true
+            if (restartBlocked) {
+              state.status =
+                state.candidates.length > 0 ? "running" : "planning"
+              state.blockedReason = null
+            }
             if (state.status === "awaiting_approval" && state.candidates.length === 0) {
               // Empty plan from a failed planner must be replanned, not re-asked.
               state.status = "planning"
@@ -258,9 +266,6 @@ export default Plugin.define({
               const current = state.candidates.find((c) => c.status === "running")
               if (current) resumeFromVerifyCandidateID = current.id
             }
-          } else if (wasActive || state.status === "blocked") {
-            state.status = "blocked"
-            state.blockedReason = "Servis yeniden başladı; devam için /auto resume çalıştır."
           }
         }
       }
@@ -1365,6 +1370,19 @@ export default Plugin.define({
     })
     emitChanged = async () => {
       await registration.events.emit("changed", {})
+    }
+
+    // Eagerly resume persisted active missions in this location so a
+    // service restart continues them even before anyone opens a session.
+    try {
+      const prefix = `mission:${directory}:`
+      const page = await ctx.storage.scan({ prefix, limit: 100 })
+      for (const entry of page.entries) {
+        const sid = entry.key.slice(prefix.length)
+        if (sid) await getRunner(sid)
+      }
+    } catch {
+      // storage unavailable: runners lazy-load on first use
     }
 
     return async () => {
