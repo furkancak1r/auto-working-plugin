@@ -21,7 +21,10 @@ import {
   parseApprovalAnswer,
   userRequestedAutoStart,
   compactCandidates,
+  directiveRemovalQuery,
   isQuestionLike,
+  removeDirectivesByText,
+  userRequestedDirectiveRemoval,
   validateMetricCommand,
   renderStatusCard,
   retryDelayMs,
@@ -240,6 +243,22 @@ test("hasExternalUserMessage detects user steers, ignores own prompts", () => {
     true,
   )
   assert.equal(hasExternalUserMessage([], own), false)
+})
+
+test("directive removal helpers: intent, query cleanup, matching", () => {
+  assert.equal(userRequestedDirectiveRemoval("şu direktifi kaldır"), true)
+  assert.equal(userRequestedDirectiveRemoval("auto yolunu sil"), true)
+  assert.equal(userRequestedDirectiveRemoval("bu dosyayı sil"), false)
+  assert.equal(directiveRemovalQuery("tamam kaldır"), "")
+  assert.match(directiveRemovalQuery("repo pathini ver bana direktifini kaldır") ?? "", /pathini/)
+  assert.equal(directiveRemovalQuery("kaliteyi artır"), null)
+  const dirs = parseDirectives("kaliteyi artır, repo pathini ver bana?")
+  const byQuery = removeDirectivesByText(dirs, "pathini")
+  assert.equal(byQuery.removed.length, 1)
+  assert.equal(byQuery.kept.length, 1)
+  const questions = removeDirectivesByText(dirs, "")
+  assert.equal(questions.removed.length, 1)
+  assert.match(questions.removed[0].text, /pathini/)
 })
 
 test("userRequestedAutoStart requires explicit auto create/start intent", () => {

@@ -4,6 +4,7 @@ import {
   compactCandidates,
   createMission,
   decidePermission,
+  directiveRemovalQuery,
   detectVerifyCommands,
   emptyMission,
   evaluateCandidate,
@@ -20,10 +21,12 @@ import {
   parseDirectives,
   rankQueue,
   recordMetric,
+  removeDirectivesByText,
   renderStatusCard,
   retryDelayMs,
   trLower,
   userRequestedAutoStart,
+  userRequestedDirectiveRemoval,
   validateMetricCommand,
   DEFAULT_CHILD_ATTEMPTS,
   refreshDirectiveProgress,
@@ -759,7 +762,10 @@ export default Plugin.define({
         await persist()
         return
       }
-      if (!/tekrar|retry|yeniden/i.test(answer) && !isQuestionLike(answer)) {
+      const removalQuery = directiveRemovalQuery(answer)
+      if (removalQuery !== null) {
+        state.directives = removeDirectivesByText(state.directives, removalQuery).kept
+      } else if (!/tekrar|retry|yeniden/i.test(answer) && !isQuestionLike(answer)) {
         for (const d of parseDirectives(answer)) {
           if (!state.directives.some((x) => x.text === d.text)) state.directives.push(d)
         }
@@ -917,7 +923,10 @@ export default Plugin.define({
             await persist()
             return false
           }
-          if (!isQuestionLike(answer)) {
+          const removalQuery = directiveRemovalQuery(answer)
+          if (removalQuery !== null) {
+            state.directives = removeDirectivesByText(state.directives, removalQuery).kept
+          } else if (!isQuestionLike(answer)) {
             for (const d of parseDirectives(answer)) {
               if (!state.directives.some((x) => x.text === d.text)) state.directives.push(d)
             }
@@ -1176,6 +1185,25 @@ export default Plugin.define({
       return lines.join("\n")
     }
 
+    /** Remove directives matching a query; heals a no-candidate block. */
+    async function removeDirective(query: string): Promise<string[]> {
+      const { kept, removed } = removeDirectivesByText(state.directives, query)
+      state.directives = kept
+      await persist()
+      if (
+        removed.length > 0 &&
+        state.status === "blocked" &&
+        state.blockedReason?.includes("yeni aday bulunamadı") &&
+        rankQueue(state).length > 0
+      ) {
+        state.status = "running"
+        state.blockedReason = null
+        await persist()
+        launchLoop()
+      }
+      return removed.map((d) => d.text)
+    }
+
     /** Start a fresh mission (bypasses /auto subcommand parsing). */
     async function startMission(text: string): Promise<void> {
       stopRequested = false
@@ -1249,6 +1277,15 @@ export default Plugin.define({
         launchLoop()
         return
       }
+      if (sub("remove")) {
+        const removed = await removeDirective(rest("remove"))
+        await notify(
+          removed.length > 0
+            ? `Direktif kaldırıldı: ${removed.join(" · ")}`
+            : "Eşleşen direktif bulunamadı.",
+        )
+        return
+      }
       if (sub("add")) {
         const added = parseDirectives(rest("add"))
         for (const d of added) {
@@ -1316,6 +1353,7 @@ export default Plugin.define({
       ensureLoaded,
       handleCommand,
       startMission,
+      removeDirective,
       snapshot,
       get state() {
         return state
@@ -1555,6 +1593,49 @@ export default Plugin.define({
           }
           return {
             content: `auto-working başlatıldı: ${directives}. Plan hazırlanıyor; onay bu sohbette sorulacak, turlar burada görünecek.`,
+          }
+        },
+      })
+      editor.add({
+        name: "remove",
+        description:
+          "Bu oturumdaki auto mission'dan direktif kaldırır. YALNIZCA kullanıcı bu sohbette açıkça direktif kaldırmamı istediğinde çağır. query: kaldırılacak direktifin ayırt edici parçası (örn. 'repo pathini'); boş query soru şeklindeki direktifleri kaldırır.",
+        input: {
+          type: "object",
+          properties: { query: { type: "string" } },
+          required: ["query"],
+          additionalProperties: false,
+        },
+        options: { namespace: "auto_working", codemode: true },
+        execute: async (input, context) => {
+          const sid = String(context.sessionID)
+          if (context.agent === "auto-worker" || context.agent === "auto-reviewer") {
+            return { content: "Worker/reviewer oturumları direktif kaldıramaz." }
+          }
+          const runner = await getRunner(sid)
+          let lastUserText = ""
+          try {
+            const messages = (await ctx.session.context({
+              sessionID: sid as never,
+            })) as unknown[]
+            lastUserText = extractTextByRole(messages, "user")
+          } catch {
+            lastUserText = ""
+          }
+          if (!userRequestedDirectiveRemoval(lastUserText)) {
+            return {
+              content:
+                "Bu araç yalnızca kullanıcı bu sohbette açıkça direktif kaldırmamı istediğinde çalışır. Önce kullanıcıdan açık onay iste, sonra tekrar dene.",
+            }
+          }
+          const rawQuery = (input as { query?: unknown } | undefined)?.query
+          const query = typeof rawQuery === "string" ? rawQuery : ""
+          const removed = await runner.removeDirective(query)
+          return {
+            content:
+              removed.length > 0
+                ? `Kaldırıldı: ${removed.join(" · ")}. Kalan direktifler: ${runner.state.directives.map((d) => d.text).join(" · ") || "(yok)"}`
+                : "Eşleşen aktif direktif bulunamadı.",
           }
         },
       })

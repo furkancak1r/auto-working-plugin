@@ -284,6 +284,58 @@ export function userRequestedAutoStart(text: string): boolean {
   return /\b(oluştur|başlat|kur|aç|çalıştır|kullan|yap)\b/.test(t)
 }
 
+const REMOVAL_VERB = /(kaldır|sil|remove|çıkar)/
+const REMOVAL_NOUN = /(direktif|auto|yön|onu|şunu)/
+
+/**
+ * Intent gate for the model-callable remove tool: an explicit directive
+ * removal request in the user's latest message.
+ */
+export function userRequestedDirectiveRemoval(text: string): boolean {
+  const t = trLower(text)
+  return REMOVAL_VERB.test(t) && REMOVAL_NOUN.test(t)
+}
+
+/**
+ * If a chat answer is actually a removal instruction ("tamam kaldır",
+ * "şu direktifi sil"), return the cleaned query instead of treating the
+ * whole sentence as a new directive. Empty query means "remove the
+ * question-like directives". Returns null for ordinary directive text.
+ */
+export function directiveRemovalQuery(text: string): string | null {
+  const t = trLower(text).trim()
+  const startsWithRemoval = /^(tamam\s+)?(kaldır|sil|remove|çıkar)\b/.test(t)
+  if (!REMOVAL_VERB.test(t) || (!REMOVAL_NOUN.test(t) && !startsWithRemoval)) return null
+  const filler = new Set([
+    "tamam", "lütfen", "direktifi", "direktif", "direktifini", "auto", "auto-working",
+    "kaldır", "sil", "remove", "çıkar", "onu", "şunu", "ikinci", "üçüncü", "ilgilidir",
+  ])
+  const query = t
+    .split(/\s+/)
+    .filter((w) => w && !filler.has(w))
+    .join(" ")
+    .trim()
+  return query
+}
+
+/** Remove directives matching a query; empty query removes question-like ones. */
+export function removeDirectivesByText(
+  directives: Directive[],
+  query: string,
+): { kept: Directive[]; removed: Directive[] } {
+  const q = trLower(query).trim()
+  const matches = (d: Directive): boolean => {
+    if (!q) return isQuestionLike(d.text)
+    const hay = trLower(d.text)
+    if (hay.includes(q)) return true
+    return q.split(/\s+/).every((tok) => tok && hay.includes(tok))
+  }
+  return {
+    kept: directives.filter((d) => !matches(d)),
+    removed: directives.filter(matches),
+  }
+}
+
 /** A chat question captured as a directive can never produce a candidate. */
 export function isQuestionLike(text: string): boolean {
   return text.trim().endsWith("?")
