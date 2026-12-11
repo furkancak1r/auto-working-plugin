@@ -15,7 +15,7 @@ const AUTOWORKING_RPC = {
     getSnapshot: {
       input: {
         type: 'object',
-        properties: { sessionID: { type: 'string' } },
+        properties: { sessionID: { type: 'string' }, compact: { type: 'boolean' } },
         required: [],
         additionalProperties: false,
       },
@@ -97,7 +97,7 @@ async function fetchSnapshot(ctx, directory, sessionID) {
   const result = await ctx.client
     .rpc(AUTOWORKING_RPC)
     .getSnapshot(
-      sessionID ? { sessionID } : {},
+      sessionID ? { sessionID, compact: true } : { compact: true },
       directory ? { location: { directory } } : undefined,
     );
   return JSON.parse(result.snapshotJson);

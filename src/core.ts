@@ -140,6 +140,16 @@ export interface MissionState {
 export type MissionSnapshot = MissionState
 
 /**
+ * Candidates to ship in a compact snapshot: the most recent 80 plus every
+ * queued/running one (an old queued candidate must never vanish from the
+ * queue view just because newer candidates were appended after it).
+ */
+export function compactCandidates(candidates: Candidate[]): Candidate[] {
+  const recent = new Set(candidates.slice(-80).map((c) => c.id))
+  return candidates.filter((c) => recent.has(c.id) || c.status === "queued" || c.status === "running")
+}
+
+/**
  * One-glance status card rendered into the approval session as an
  * instructions entry (the same channel /goal uses), so the state is visible
  * in normal chat without opening a panel.

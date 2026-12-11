@@ -12,7 +12,7 @@ export const AutoWorking = Rpc.define({
     getSnapshot: {
       input: {
         type: "object",
-        properties: { sessionID: { type: "string" } },
+        properties: { sessionID: { type: "string" }, compact: { type: "boolean" } },
         required: [],
         additionalProperties: false,
       },

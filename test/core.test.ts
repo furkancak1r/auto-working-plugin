@@ -19,6 +19,7 @@ import {
   notifyDedupeKey,
   parseApprovalAnswer,
   userRequestedAutoStart,
+  compactCandidates,
   isQuestionLike,
   validateMetricCommand,
   renderStatusCard,
@@ -214,6 +215,17 @@ test("extractTurnText ignores assistant replies to external user steers", () => 
 test("isQuestionLike flags chat questions mistaken for directives", () => {
   assert.equal(isQuestionLike("repo pathini ver bana?"), true)
   assert.equal(isQuestionLike("kaliteyi artır"), false)
+})
+
+test("compactCandidates keeps recent + queued/running, drops old finished", () => {
+  const many = Array.from({ length: 100 }, (_, i) =>
+    cand({ id: `c${i}`, status: i === 3 ? "queued" : i === 90 ? "running" : "done" }),
+  )
+  const compact = compactCandidates(many)
+  assert.ok(compact.some((c) => c.id === "c3"), "old queued candidate kept")
+  assert.ok(compact.some((c) => c.id === "c90"), "running candidate kept")
+  assert.ok(!compact.some((c) => c.id === "c0"), "old done candidate dropped")
+  assert.ok(compact.length <= 82)
 })
 
 test("userRequestedAutoStart requires explicit auto create/start intent", () => {

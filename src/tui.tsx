@@ -16,7 +16,7 @@ function useSnapshot(pollMs: number) {
       const directory = context.location?.directory
       const result = (await context.client
         .rpc(AutoWorking)
-        .getSnapshot({}, directory ? { location: { directory } } : undefined)) as {
+        .getSnapshot({ compact: true }, directory ? { location: { directory } } : undefined)) as {
         snapshotJson: string
       }
       setSnap(JSON.parse(result.snapshotJson) as Snapshot)

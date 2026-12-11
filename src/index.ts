@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin"
 import { AutoWorking } from "./rpc.ts"
 import {
+  compactCandidates,
   createMission,
   decidePermission,
   detectVerifyCommands,
@@ -129,7 +130,7 @@ export default Plugin.define({
     let resumeFromVerifyCandidateID: string | null = null
     let loadPromise: Promise<void> | null = null
 
-    function snapshot() {
+    function snapshot(compact = false) {
       const latest: Record<string, number> = {}
       for (const name of new Set(state.metrics.map((m) => m.name))) {
         const v = latestMetric(state, name)
@@ -137,6 +138,16 @@ export default Plugin.define({
       }
       return {
         ...state,
+        // Compact snapshots (GUI/TUI polling) ship only recent history so a
+        // long-running mission's payload stays small; full snapshots remain
+        // available for API diagnostics.
+        ...(compact
+          ? {
+              candidates: compactCandidates(state.candidates),
+              learning: state.learning.slice(-50),
+              metrics: state.metrics.slice(-300),
+            }
+          : {}),
         // Closure value wins: it is set by every /auto command in this
         // instance even when the persisted field predates that fix.
         approvalSessionID: approvalSessionID ?? state.approvalSessionID,
@@ -148,6 +159,9 @@ export default Plugin.define({
     async function persist(): Promise<void> {
       state.updatedAt = Date.now()
       state.approvalSessionID = sessionID
+      // Bound state growth over very long missions: ranking and planner
+      // prompts only ever consult recent failures.
+      if (state.learning.length > 300) state.learning = state.learning.slice(-300)
       // A pristine idle runner (created by a snapshot peek) must not write
       // state files into the project just by being queried.
       const pristine =
@@ -695,15 +709,19 @@ export default Plugin.define({
     }
 
     async function measureBaselines(candidates: Candidate[]): Promise<void> {
-      for (const c of candidates) {
-        if (c.metric?.command && c.metric.before === null) {
-          const value = await measure(c.metric.command)
-          if (value !== null) {
-            c.metric.before = value
-            recordMetric(state, c.metric.name, value)
+      // Baseline measurements are independent read-only commands; run them
+      // concurrently so planning does not serialize 8 slow measurements.
+      await Promise.all(
+        candidates.map(async (c) => {
+          if (c.metric?.command && c.metric.before === null) {
+            const value = await measure(c.metric.command)
+            if (value !== null) {
+              c.metric.before = value
+              recordMetric(state, c.metric.name, value)
+            }
           }
-        }
-      }
+        }),
+      )
     }
 
     async function askRetryOrStop(reason: string): Promise<void> {
@@ -1542,10 +1560,12 @@ export default Plugin.define({
 
     const registration = await ctx.rpc.register(AutoWorking, {
       getSnapshot: async (input) => {
-        const sid = (input as { sessionID?: unknown } | undefined)?.sessionID
+        const parsed = input as { sessionID?: unknown; compact?: unknown } | undefined
+        const sid = parsed?.sessionID
+        const compact = parsed?.compact === true
         if (typeof sid === "string" && sid) {
           const runner = await peekRunner(sid)
-          return { snapshotJson: JSON.stringify(runner.snapshot()) }
+          return { snapshotJson: JSON.stringify(runner.snapshot(compact)) }
         }
         const all = [...runners.values()]
         const active = all.find((r) =>
@@ -1554,7 +1574,7 @@ export default Plugin.define({
         const fallback = active ?? all[0]
         return {
           snapshotJson: JSON.stringify(
-            fallback ? fallback.snapshot() : { ...emptyMission(), approvalSessionID: null },
+            fallback ? fallback.snapshot(compact) : { ...emptyMission(), approvalSessionID: null },
           ),
         }
       },
