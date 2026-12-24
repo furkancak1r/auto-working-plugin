@@ -36,7 +36,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@opencode/plugin": "2.3.0"
+    "@opencode/plugin": "2.6.7"
   },
   "peerDependencies": {
     "@opentui/core": ">=0.8.0",
